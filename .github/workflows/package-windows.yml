@@ -40,7 +40,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: vcpkg_installed
-          key: vcpkg-${{ runner.os }}-x64-windows-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-${{ runner.os }}-x64-windows-${{ hashFiles('vcpkg.json', 'vcpkg-ports/**') }}
 
       # A full clone: vcpkg resolves the builtin-baseline of vcpkg.json from its history
       - name: Build FFmpeg with vcpkg

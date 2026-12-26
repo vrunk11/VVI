@@ -9,7 +9,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(VVI_COMMIT "unknown" CACHE STRING "Commit reported by vvi --version")
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil)
 
 if(MSVC)
     add_compile_options(/W3)
@@ -18,18 +18,31 @@ else()
 endif()
 
 add_library(libvvi STATIC
+    src/core/chain.c
     src/core/fifo.c
+    src/core/format.c
+    src/core/pack.c
+    src/core/picture.c
+    src/core/rolloff.c
     src/core/transcode.c
     src/core/version.c
+    src/core/window.c
+    src/io/encoder.c
     src/io/input.c
     src/io/output.c
-    src/io/platform.c)
+    src/io/platform.c
+    src/io/timeline.c)
 set_target_properties(libvvi PROPERTIES OUTPUT_NAME vvi)
 target_include_directories(libvvi PUBLIC include)
 target_compile_definitions(libvvi PRIVATE
     VVI_VERSION="${PROJECT_VERSION}"
     VVI_COMMIT="${VVI_COMMIT}")
 target_link_libraries(libvvi PUBLIC PkgConfig::FFMPEG)
+# the mathematical functions are a library of their own on Linux
+find_library(MATH_LIBRARY m)
+if(MATH_LIBRARY AND NOT MSVC)
+    target_link_libraries(libvvi PUBLIC m)
+endif()
 
 add_executable(vvi src/cli/main.c)
 target_link_libraries(vvi PRIVATE libvvi)
@@ -49,20 +62,18 @@ install(TARGETS vvi RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(test_version tests/unit/test_version.c)
-    target_link_libraries(test_version PRIVATE libvvi)
-    add_test(NAME version COMMAND test_version)
-    set_tests_properties(version PROPERTIES LABELS unit)
+    # tests/unit/test_<name>.c
+    foreach(name IN ITEMS version fifo chain timeline rolloff window pack encoder)
+        add_executable(test_${name} tests/unit/test_${name}.c)
+        target_link_libraries(test_${name} PRIVATE libvvi)
+        add_test(NAME ${name} COMMAND test_${name})
+        set_tests_properties(${name} PROPERTIES LABELS unit)
+    endforeach()
 
     add_test(NAME cli_exit_codes
         COMMAND ${CMAKE_COMMAND} -DVVI=$<TARGET_FILE:vvi>
                 -P ${CMAKE_SOURCE_DIR}/tests/cli_exit_codes.cmake)
     set_tests_properties(cli_exit_codes PROPERTIES LABELS functional)
-
-    add_executable(test_fifo tests/unit/test_fifo.c)
-    target_link_libraries(test_fifo PRIVATE libvvi)
-    add_test(NAME fifo COMMAND test_fifo)
-    set_tests_properties(fifo PROPERTIES LABELS unit)
 
     add_test(NAME transcode
         COMMAND ${CMAKE_COMMAND} -DVVI=$<TARGET_FILE:vvi> -DWORK=${CMAKE_BINARY_DIR}

@@ -43,7 +43,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: vcpkg_installed
-          key: vcpkg-${{ runner.os }}-arm64-osx-dynamic-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-${{ runner.os }}-arm64-osx-dynamic-${{ hashFiles('vcpkg.json', 'vcpkg-ports/**') }}
 
       - name: Build FFmpeg with vcpkg
         if: steps.vcpkg-cache.outputs.cache-hit != 'true'

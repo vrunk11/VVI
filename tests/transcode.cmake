@@ -23,6 +23,11 @@ endfunction()
 
 transcode(0 "${pictures} pictures written" ${input} ${first} -preset ultrafast)
 transcode(0 "${pictures} pictures written" ${first} ${second} -c:v libx264 -preset ultrafast)
+# another depth
+transcode(0 "with libx264" ${input} ${first} -y -c:v libx264 -preset ultrafast -depth 10)
+transcode(0 "with ffv1" ${input} ${first} -y -c:v ffv1 -depth 9 -precision 64)
+transcode(1 "does not take" ${input} ${second} -y -c:v libx264 -depth 12)
+transcode(0 "${pictures} pictures written" ${input} ${first} -y -preset ultrafast)
 # an existing output is only replaced on demand, and never the input
 transcode(1 "exists" ${input} ${first})
 transcode(0 "${pictures} pictures written" ${input} ${first} -y -preset ultrafast)

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: 2026 vrunk11
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,12 +28,78 @@ static void usage(FILE *out)
     fputs("usage: vvi [options] input [output]\n"
           "  -i FILE        input\n"
           "  -o FILE        output (default: the input's name with .vvi.mkv)\n"
-          "  -c:v NAME      video encoder (default: libx265)\n"
+          "  -c:v NAME      video encoder (default: like the source, or better)\n"
           "  -crf VALUE     quality, lower is better (default: 18 with libx264/libx265)\n"
           "  -preset NAME   encoder speed preset\n"
+          "  -depth BITS    bits per sample of the output, 8 to 16 (default: like the source,\n"
+          "                 with the fewest more that keep what processing\n"
+          "                 puts beyond black and white)\n"
+          "  -window SECONDS\n"
+          "                 length of the smooth change around pictures that go beyond\n"
+          "                 black or white, 1 to 60 (default: by picture size, 10 up\n"
+          "                 to 1080p, 8 in 4K, 6 in 8K); half of it is held in memory\n"
+          "  -precision BITS\n"
+          "                 size of the integers processing uses, 32 or 64 (default: 32)\n"
           "  -y             replace an existing output\n"
           "  --help, --version\n"
           "Audio, subtitles, chapters and metadata are copied.\n", out);
+}
+
+/* Options followed by a value, and where it goes */
+static const struct ValueOption {
+    const char *name;
+    size_t field;
+} value_options[] = {
+    { "-i",      offsetof(VviOptions, input) },
+    { "-o",      offsetof(VviOptions, output) },
+    { "-c:v",    offsetof(VviOptions, video_codec) },
+    { "-crf",    offsetof(VviOptions, crf) },
+    { "-preset", offsetof(VviOptions, preset) },
+};
+
+/* Field the value of this option goes to, NULL when it is not one of them */
+static const char **value_field(VviOptions *options, const char *name)
+{
+    for (size_t i = 0; i < sizeof(value_options) / sizeof(*value_options); i++)
+        if (!strcmp(value_options[i].name, name))
+            return (const char **)((char *)options + value_options[i].field);
+    return NULL;
+}
+
+/* Options followed by a number: among a few, ended by 0, or from 1 to `most` */
+static const struct NumberOption {
+    const char *name;
+    size_t field;
+    int allowed[8];
+    int most;
+} number_options[] = {
+    { "-depth",     offsetof(VviOptions, depth), { 8, 9, 10, 12, 14, 16 }, 0 },
+    { "-precision", offsetof(VviOptions, bits),  { 32, 64 }, 0 },
+    { "-window",    offsetof(VviOptions, window), { 0 }, 60 },
+};
+
+static const struct NumberOption *number_option(const char *name)
+{
+    for (size_t i = 0; i < sizeof(number_options) / sizeof(*number_options); i++)
+        if (!strcmp(number_options[i].name, name))
+            return &number_options[i];
+    return NULL;
+}
+
+/* The number written in text if the option takes it, 0 otherwise */
+static int number_in(const char *text, const struct NumberOption *option)
+{
+    char *end;
+    long number = strtol(text, &end, 10);
+
+    if (*end)
+        return 0;
+    if (number >= 1 && number <= option->most)
+        return (int)number;
+    for (const int *allowed = option->allowed; *allowed; allowed++)
+        if (*allowed == number)
+            return *allowed;
+    return 0;
 }
 
 static int wrong(const char *what, const char *argument)
@@ -72,7 +139,8 @@ static int run(int argc, char **argv)
 
     for (int i = 1; i < argc; i++) {
         const char *argument = argv[i];
-        const char **value = NULL;
+        const char **value = value_field(&options, argument);
+        const struct NumberOption *number = number_option(argument);
 
         if (!strcmp(argument, "--help")) {
             usage(stdout);
@@ -87,23 +155,20 @@ static int run(int argc, char **argv)
             options.overwrite = 1;
             continue;
         }
-        if (!strcmp(argument, "-i"))
-            value = &options.input;
-        else if (!strcmp(argument, "-o"))
-            value = &options.output;
-        else if (!strcmp(argument, "-c:v"))
-            value = &options.video_codec;
-        else if (!strcmp(argument, "-crf"))
-            value = &options.crf;
-        else if (!strcmp(argument, "-preset"))
-            value = &options.preset;
-        else if (argument[0] == '-' && argument[1])
-            return wrong("unknown option ", argument);
-
-        if (value) {
+        if (value || number) {
             if (++i == argc)
                 return wrong("a value is missing after ", argument);
-            *value = argv[i];
+            if (value) {
+                *value = argv[i];
+            } else {
+                int chosen = number_in(argv[i], number);
+
+                if (!chosen)
+                    return wrong("not a possible value: ", argv[i]);
+                *(int *)((char *)&options + number->field) = chosen;
+            }
+        } else if (argument[0] == '-' && argument[1]) {
+            return wrong("unknown option ", argument);
         } else if (!options.input) {
             options.input = argument;
         } else if (!options.output) {

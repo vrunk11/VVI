@@ -1,0 +1,403 @@
+/*
+ * pack.c - between the pixel formats of files and the samples of the chain
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2026 vrunk11
+ */
+#include <math.h>
+
+#include <libavutil/common.h>
+#include <libavutil/intreadwrite.h>
+#include <libavutil/pixdesc.h>
+
+#include "pack.h"
+
+/* Position of UNIT, see picture.h */
+#define UNIT_BITS(bits) ((bits) == 64 ? 48 : 30)
+
+/* One component of a picture in the format of a file */
+typedef struct Component {
+    uint8_t *data;
+    ptrdiff_t stride;
+    int step;       /* bytes from a sample to the next */
+    int bytes;      /* read and written at once: 1 or 2 */
+    int shift;      /* position of the sample in them */
+    int depth;
+    int others;     /* bits of the same bytes that hold other components */
+} Component;
+
+int vvi_packable(enum AVPixelFormat pixels)
+{
+    const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(pixels);
+    const uint64_t unreachable = AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM |
+                                 AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_FLOAT |
+                                 AV_PIX_FMT_FLAG_BAYER | AV_PIX_FMT_FLAG_BE;
+
+    if (!format || (format->flags & unreachable))
+        return 0;
+    for (int i = 0; i < format->nb_components; i++)
+        if (format->comp[i].depth + format->comp[i].shift > 16)
+            return 0;
+    return 1;
+}
+
+int vvi_pixels_depth(enum AVPixelFormat pixels)
+{
+    const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(pixels);
+
+    return format ? format->comp[0].depth : 0;
+}
+
+enum AVPixelFormat vvi_pixels_with_depth(enum AVPixelFormat pixels, int depth)
+{
+    const uint64_t kind = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_ALPHA;
+    const AVPixFmtDescriptor *from = av_pix_fmt_desc_get(pixels);
+    const AVPixFmtDescriptor *to = NULL;
+
+    if (!vvi_packable(pixels))
+        return AV_PIX_FMT_NONE;
+    if (from->comp[0].depth == depth)
+        return pixels;
+    while ((to = av_pix_fmt_desc_next(to))) {
+        int planar = vvi_packable(av_pix_fmt_desc_get_id(to));
+
+        /* each component alone in its plane, in the low bits */
+        for (int i = 0; planar && i < to->nb_components; i++)
+            planar = to->comp[i].depth == depth && to->comp[i].shift == 0 &&
+                     to->comp[i].step == (depth > 8 ? 2 : 1) && to->comp[i].offset == 0;
+        if (planar && to->nb_components == from->nb_components &&
+            (to->flags & kind) == (from->flags & kind) &&
+            to->log2_chroma_w == from->log2_chroma_w && to->log2_chroma_h == from->log2_chroma_h)
+            return av_pix_fmt_desc_get_id(to);
+    }
+    return AV_PIX_FMT_NONE;
+}
+
+static int bytes_of(const AVComponentDescriptor *component)
+{
+    return component->depth + component->shift > 8 ? 2 : 1;
+}
+
+/* Some formats, such as X2RGB10, pack several components in the same bytes */
+static int shares_bytes(const AVPixFmtDescriptor *format, int index)
+{
+    const AVComponentDescriptor *a = &format->comp[index];
+
+    for (int i = 0; i < format->nb_components; i++) {
+        const AVComponentDescriptor *b = &format->comp[i];
+
+        if (i != index && a->plane == b->plane && a->offset < b->offset + bytes_of(b) &&
+            b->offset < a->offset + bytes_of(a))
+            return 1;
+    }
+    return 0;
+}
+
+static Component component_of(const AVFrame *frame, int index)
+{
+    const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(frame->format);
+    const AVComponentDescriptor *from = &format->comp[index];
+    Component component = {
+        .data = frame->data[from->plane] + from->offset,
+        .stride = frame->linesize[from->plane],
+        .step = from->step,
+        .bytes = bytes_of(from),
+        .shift = from->shift,
+        .depth = from->depth,
+    };
+
+    if (shares_bytes(format, index))
+        component.others = ~(((1 << from->depth) - 1) << from->shift);
+    return component;
+}
+
+/* The loops over a line, for each size of the samples of the chain and each
+   number of bytes in the file. READ and WRITE are the only differences. */
+#define UNPACK_LINE(type, READ, mask, step)                                         \
+    do {                                                                            \
+        type *to = (type *)line;                                                    \
+        for (int x = 0; x < width; x++)                                             \
+            to[x] = (type)((READ(from + x * (ptrdiff_t)(step)) >> shift) & (mask))  \
+                    << up;                                                          \
+    } while (0)
+
+static void unpack_line(void *line, int bits, const uint8_t *from, const Component *component,
+                        int width)
+{
+    const int mask = (1 << component->depth) - 1;
+    const int shift = component->shift, step = component->step;
+    const int up = UNIT_BITS(bits) - component->depth;
+
+    if (bits == 64) {
+        if (component->bytes == 1)
+            UNPACK_LINE(int64_t, AV_RL8, mask, step);
+        else
+            UNPACK_LINE(int64_t, AV_RL16, mask, step);
+    } else {
+        /* the constant steps are the planar formats, which vectorize */
+        if (component->bytes == 1 && step == 1)
+            UNPACK_LINE(int32_t, AV_RL8, mask, 1);
+        else if (component->bytes == 1)
+            UNPACK_LINE(int32_t, AV_RL8, mask, step);
+        else if (step == 2)
+            UNPACK_LINE(int32_t, AV_RL16, mask, 2);
+        else
+            UNPACK_LINE(int32_t, AV_RL16, mask, step);
+    }
+}
+
+VviPicture *vvi_unpack(const AVFrame *frame, const VviFormat *format)
+{
+    VviPicture *picture = vvi_picture_new(format, frame);
+
+    if (!picture)
+        return NULL;
+    for (int i = 0; i < picture->count; i++) {
+        const VviPlane *plane = &picture->planes[i];
+        const Component component = component_of(frame, i);
+
+        for (int y = 0; y < plane->height; y++)
+            unpack_line((uint8_t *)plane->data + y * plane->stride * (format->bits / 8),
+                        format->bits, component.data + y * component.stride, &component,
+                        plane->width);
+    }
+    return picture;
+}
+
+/* Nearest value of the output, between 0 and max */
+#define ROUND(value) \
+    ((int)((FFMIN(FFMAX(value, 0), highest) + half) >> down))
+
+#define PACK_LINE(type, WRITE, step)                                                \
+    do {                                                                            \
+        const type *from = (const type *)line;                                      \
+        const type half = (type)1 << (down - 1);                                    \
+        const type highest = (type)max << down;                                     \
+        for (int x = 0; x < width; x++)                                             \
+            WRITE(to + x * (ptrdiff_t)(step), ROUND(from[x]) << shift);             \
+    } while (0)
+
+static void write_sample(uint8_t *to, const Component *component, int value)
+{
+    value <<= component->shift;
+    if (component->bytes == 1)
+        *to = (uint8_t)((*to & component->others) | value);
+    else
+        AV_WL16(to, (uint16_t)((AV_RL16(to) & component->others) | value));
+}
+
+static void pack_line(uint8_t *to, const Component *component, const void *line, int bits,
+                      int width)
+{
+    const int max = (1 << component->depth) - 1;
+    const int shift = component->shift, step = component->step;
+    const int down = UNIT_BITS(bits) - component->depth;
+
+    if (bits == 32 && !component->others && component->bytes == 1 && step == 1) {
+        PACK_LINE(int32_t, AV_WB8, 1);
+    } else if (bits == 32 && !component->others && component->bytes == 2 && step == 2) {
+        PACK_LINE(int32_t, AV_WL16, 2);
+    } else {
+        const int64_t half = (int64_t)1 << (down - 1), highest = (int64_t)max << down;
+
+        for (int x = 0; x < width; x++) {
+            int64_t value = bits == 64 ? ((const int64_t *)line)[x] : ((const int32_t *)line)[x];
+
+            write_sample(to + x * (ptrdiff_t)step, component, ROUND(value));
+        }
+    }
+}
+
+/* What a shift does not do: rolled off at both ends, with all the precision of
+   the chain, and only then brought to the depth: value * scale + offset.
+   The low end is seen upside down, as the rolloff goes up. */
+typedef struct Curve {
+    double scale, offset;
+    VviRolloff low, high;
+} Curve;
+
+static void pack_line_curved(uint8_t *to, const Component *component, const void *line, int bits,
+                             int width, const Curve *curve)
+{
+    const int max = (1 << component->depth) - 1;
+
+    for (int x = 0; x < width; x++) {
+        double value = bits == 64 ? (double)((const int64_t *)line)[x] : ((const int32_t *)line)[x];
+
+        if (value > curve->high.knee)
+            value = vvi_rolloff_apply(&curve->high, value);
+        else if (-value > curve->low.knee)
+            value = -vvi_rolloff_apply(&curve->low, -value);
+        value = value * curve->scale + curve->offset + 0.5;
+        write_sample(to + x * (ptrdiff_t)component->step, component,
+                     value <= 0 ? 0 : value >= max ? max : (int)value);
+    }
+}
+
+/* The range of a component, as fractions of UNIT */
+typedef struct Range {
+    double black, white;    /* the most saturated colours, in chroma */
+    double last;            /* largest value of the source, at or beyond white */
+} Range;
+
+static Range range_of(int full, int chroma, int source_depth)
+{
+    const double last = 1 - 1.0 / (1 << source_depth);
+    Range range = { full ? 0 : 16 / 256.0, full ? last : 235 / 256.0, last };
+
+    if (chroma) {
+        /* the same on both sides of grey, so that hues hold */
+        range.white = full ? last : 240 / 256.0;
+        range.black = 1 - range.white;
+    }
+    return range;
+}
+
+/* The ends of the range of a component, in samples of the chain */
+static void roll_off(Curve *curve, Range range, int chroma, VviStrength strength, double unit)
+{
+    const double distance = (range.white - range.black) * unit;
+
+    curve->low = vvi_rolloff(-range.black * unit, 0, VVI_BLACK_ROOM * distance,
+                             strength.of[chroma ? VVI_CHROMA : VVI_BLACKS]);
+    curve->high = vvi_rolloff(range.white * unit, range.last * unit,
+                              (chroma ? VVI_BLACK_ROOM : VVI_WHITE_ROOM) * distance,
+                              strength.of[chroma ? VVI_CHROMA : VVI_WHITES]);
+}
+
+/* Codes of the output for one UNIT. In full range whose depth changes, 255
+   becomes 1023, not 1020. */
+static double codes_per_unit(int full, int source_depth, int depth)
+{
+    const double ones = (double)((1 << source_depth) - 1) / (1 << source_depth);
+
+    return full && depth != source_depth ? ((1 << depth) - 1) / ones : 1 << depth;
+}
+
+static int depth_of(enum AVPixelFormat pixels, int index)
+{
+    const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(pixels);
+
+    return format->comp[index < format->nb_components ? index : 0].depth;
+}
+
+static int is_rgb(const VviFormat *format)
+{
+    return (av_pix_fmt_desc_get(format->pixels)->flags & AV_PIX_FMT_FLAG_RGB) != 0;
+}
+
+/* Do the numbers use the whole range, or 16 to 235 on a scale of 256? */
+static int full_range(const VviFormat *format)
+{
+    return is_rgb(format) ? format->color.range != AVCOL_RANGE_MPEG :
+                            format->color.range == AVCOL_RANGE_JPEG;
+}
+
+/* Alpha is always full range, and never brighter than opaque */
+static int is_alpha(const VviPicture *picture, int index)
+{
+    return index == 3 || (index == 1 && picture->count == 2);
+}
+
+#define EXTREMES(type)                                                              \
+    do {                                                                            \
+        type least = 0, most = 0;                                                   \
+        for (int y = 0; y < plane->height; y++) {                                   \
+            const type *line = (const type *)plane->data + y * plane->stride;       \
+            if (!y)                                                                 \
+                least = most = line[0];                                             \
+            for (int x = 0; x < plane->width; x++) {                                \
+                least = FFMIN(least, line[x]);                                      \
+                most = FFMAX(most, line[x]);                                        \
+            }                                                                       \
+        }                                                                           \
+        *low = (double)least;                                                       \
+        *high = (double)most;                                                       \
+    } while (0)
+
+static void extremes(const VviPlane *plane, int bits, double *low, double *high)
+{
+    if (bits == 64)
+        EXTREMES(int64_t);
+    else
+        EXTREMES(int32_t);
+}
+
+/* Raises `strength` to what a value this far beyond an end needs */
+static void need(double *strength, double beyond, double distance)
+{
+    *strength = FFMAX(*strength, FFMIN(beyond / (VVI_WHOLE_BEYOND * distance), 1));
+}
+
+VviStrength vvi_strength_needed(const VviPicture *picture, const VviFormat *format,
+                                enum AVPixelFormat source)
+{
+    const double unit = (double)(INT64_C(1) << UNIT_BITS(picture->bits));
+    const int full = full_range(format);
+    VviStrength strength = { { 0 } };
+
+    for (int i = 0; i < picture->count; i++) {
+        const int chroma = !is_rgb(format) && (i == 1 || i == 2);
+        const Range range = range_of(full, chroma, depth_of(source, i));
+        const double distance = range.white - range.black;
+        double low, high;
+
+        if (is_alpha(picture, i))
+            continue;
+        extremes(&picture->planes[i], picture->bits, &low, &high);
+        /* the source reaches 0 in full range, a little further from grey than white */
+        need(&strength.of[chroma ? VVI_CHROMA : VVI_BLACKS],
+             (full ? 0 : range.black) - low / unit, distance);
+        need(&strength.of[chroma ? VVI_CHROMA : VVI_WHITES],
+             high / unit - range.white, distance);
+    }
+    return strength;
+}
+
+int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFormat source,
+             VviStrength strength, AVFrame *frame)
+{
+    const double unit = (double)(INT64_C(1) << UNIT_BITS(picture->bits));
+    const int full = full_range(format);
+    int ret;
+
+    frame->width = format->width;
+    frame->height = format->height;
+    frame->format = format->pixels;
+    if ((ret = av_frame_get_buffer(frame, 0)) < 0 ||
+        (ret = av_frame_copy_props(frame, picture->info)) < 0)
+        return ret;
+
+    for (int i = 0; i < picture->count; i++) {
+        const VviPlane *plane = &picture->planes[i];
+        const Component component = component_of(frame, i);
+        const int depth = component.depth, source_depth = depth_of(source, i);
+        const int chroma = !is_rgb(format) && (i == 1 || i == 2);
+        const int alpha = is_alpha(picture, i);
+        const int rolled = format->overflow && !alpha &&
+                           (chroma ? strength.of[VVI_CHROMA] > 0 :
+                            strength.of[VVI_BLACKS] > 0 || strength.of[VVI_WHITES] > 0);
+        const int curved = rolled || ((full || alpha) && depth != source_depth);
+        const double codes = codes_per_unit(full || alpha, source_depth, depth);
+        /* chroma turns around its grey, which is in the middle at every depth */
+        Curve curve = {
+            .scale = codes / unit, .offset = chroma ? (1 << (depth - 1)) - codes / 2 : 0,
+            .low.knee = INFINITY, .high.knee = INFINITY,
+        };
+
+        if (rolled)
+            roll_off(&curve, range_of(full, chroma, source_depth), chroma, strength, unit);
+
+        for (int y = 0; y < plane->height; y++) {
+            const uint8_t *line = (const uint8_t *)plane->data +
+                                  y * plane->stride * (picture->bits / 8);
+            uint8_t *to = component.data + y * component.stride;
+
+            if (curved)
+                pack_line_curved(to, &component, line, picture->bits, plane->width, &curve);
+            else
+                pack_line(to, &component, line, picture->bits, plane->width);
+        }
+    }
+    return 0;
+}

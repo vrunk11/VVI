@@ -55,20 +55,42 @@ tests/         unit/ (library) and functional (the program end to end)
 tools/         repository scripts run by CI
 ```
 
-`docs/cadre.md` and `docs/roadmap.md`, when present, are **local notes**: never commit them,
-never quote them in committed files.
+`docs/cadre.md`, `docs/roadmap.md` and `docs/fonctions.md`, when present, are **local notes**: never
+commit them, never quote them in committed files.
 
 ## 2. Design rules
 
 - Algorithms live in `libvvi`, independent of any interface; `src/cli/` only parses and calls.
 - An image carries its information from end to end: timestamp and duration, colorimetry,
   interlacing, block grid.
+- Colours are never converted behind the user's back: the chain, every step and the encoder keep
+  the layout, depth and colorimetry of the source. What cannot be kept stops with a clear message.
+- Between the steps, samples are 32-bit integers (64 on request), shifted up at the start and
+  rounded once at the end. White leaves room above it; see `include/vvi/picture.h`.
+- The output conversion takes the fewest bits that lose nothing, or the depth it is given. It knows
+  nothing of encoders: what they accept is asked by `src/core/transcode.c`.
+- What processing pushes beyond black and white is never clipped, whatever the depth of the output:
+  `src/core/rolloff.h` is the curve, `src/core/window.h` when it applies.
 - One GPU context per instance, no global state.
 - The recommended path is the shortest to type; leaving it takes a longer command line.
 - Every processing step works on its own and every parameter is reachable.
 - What the user writes overrides what the analysis found.
 - Usable in a script: pipes, reliable exit codes, no prompt while running.
 - A processing step goes in only after it has been measured **and** judged by eye.
+
+### The list of features
+
+`docs/fonctions.md` lists what the program does and will do, as the user sees it. It shows whether
+the work still follows their vision, and whether they were understood. When it is present:
+
+- Update it as the code advances: add what is new, correct what changed, remove what is dropped.
+- It is a list of features, not a log: no history, no rejected ideas, no reasons.
+- Write it in French, in short and simple words, the way the user puts things. No technical detail
+  they did not bring up.
+- List only what the user asked for or approved. An idea of yours stays out until they say yes.
+- After each change, show the lines added or changed and ask whether they are right. Correct them
+  from the answer.
+- When the code differs from what they asked, say it in the conversation.
 
 ## 3. Do not hand-edit reference files
 
@@ -144,7 +166,8 @@ New dependencies must be GPLv3-compatible. State the licence of any dependency y
 
 - a change affects CLI options, defaults or output compatibility;
 - several approaches have materially different trade-offs;
-- a change has licensing, security or performance implications.
+- a change has licensing, security or performance implications;
+- a choice changes how the video looks or what it holds: the user validates each one.
 
 ## 10. Communication
 

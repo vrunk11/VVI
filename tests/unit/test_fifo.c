@@ -4,12 +4,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: 2026 vrunk11
  */
-#include <stdio.h>
-
 #include "vvi/fifo.h"
-
-#define CHECK(condition) \
-    do { if (!(condition)) { fprintf(stderr, "failed: %s\n", #condition); return 1; } } while (0)
+#include "check.h"
 
 static int push(VviFifo *queue, int64_t pts)
 {

@@ -1,5 +1,5 @@
 /*
- * output.c - encoding and writing
+ * output.c - writing the encoded video and the copied streams
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: 2026 vrunk11
@@ -7,10 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <libavutil/opt.h>
-#include <libavutil/pixdesc.h>
-
-#include "io.h"
+#include "output.h"
 
 /* Copied packets kept while the first picture is not yet decoded */
 #define HELD_MAX 4096
@@ -77,6 +74,8 @@ int vvi_output_open(VviOutput *output, const VviInput *input, const VviOptions *
     const AVFormatContext *from = input->format;
     int ret;
 
+    output->input = input;
+    output->options = options;
     ret = avformat_alloc_output_context2(&output->format, NULL, NULL, options->output);
     if (ret < 0)
         return ret;
@@ -112,130 +111,6 @@ int vvi_output_open(VviOutput *output, const VviInput *input, const VviOptions *
     return copy_chapters(output, input);
 }
 
-/* The source's format when the encoder takes it, the closest one otherwise */
-static enum AVPixelFormat encoder_format(const AVCodec *codec, enum AVPixelFormat source)
-{
-    const enum AVPixelFormat *list = NULL;
-    const void *configs = NULL;
-
-    if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0,
-                                     &configs, NULL) < 0 || !configs)
-        return source;
-    list = configs;
-    for (int i = 0; list[i] != AV_PIX_FMT_NONE; i++)
-        if (list[i] == source)
-            return source;
-    return avcodec_find_best_pix_fmt_of_list(list, source, 0, NULL);
-}
-
-static int depth(enum AVPixelFormat format)
-{
-    const AVPixFmtDescriptor *description = av_pix_fmt_desc_get(format);
-
-    return description ? description->comp[0].depth : 8;
-}
-
-static int set_option(AVCodecContext *encoder, const char *name, const char *value)
-{
-    int ret = av_opt_set(encoder->priv_data, name, value, 0);
-
-    if (ret < 0)
-        fprintf(stderr, "vvi: encoder %s does not accept -%s %s\n",
-                encoder->codec->name, name, value);
-    return ret;
-}
-
-/* Picture layout to announce in the output, so that players still deinterlace */
-static enum AVFieldOrder field_order(const VviInput *input, const AVFrame *frame)
-{
-    if (frame->flags & AV_FRAME_FLAG_INTERLACED)
-        return frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? AV_FIELD_TT : AV_FIELD_BB;
-    return input->decoder->field_order;
-}
-
-static int open_encoder(VviOutput *output, const VviInput *input,
-                        const VviOptions *options, const AVFrame *frame)
-{
-    const char *name = options->video_codec ? options->video_codec : "libx265";
-    const AVCodec *codec = avcodec_find_encoder_by_name(name);
-    AVStream *source = input->format->streams[input->video];
-    AVCodecContext *encoder;
-    const char *crf = options->crf;
-    int ret;
-
-    if (!codec) {
-        fprintf(stderr, "vvi: no encoder named %s in this FFmpeg\n", name);
-        return AVERROR_ENCODER_NOT_FOUND;
-    }
-    encoder = output->encoder = avcodec_alloc_context3(codec);
-    if (!encoder)
-        return AVERROR(ENOMEM);
-
-    encoder->width = frame->width;
-    encoder->height = frame->height;
-    encoder->pix_fmt = encoder_format(codec, frame->format);
-    /* losing bits is visible on HDR: never do it silently */
-    if (depth(encoder->pix_fmt) < depth(frame->format))
-        fprintf(stderr, "vvi: warning: this %s only takes %d bits, the %d-bit source is reduced\n",
-                name, depth(encoder->pix_fmt), depth(frame->format));
-    encoder->time_base = source->time_base;
-    /* MPEG-4 part 2 cannot express the 1/90000 of DVD and transport streams */
-    if (codec->id == AV_CODEC_ID_MPEG4)
-        av_reduce(&encoder->time_base.num, &encoder->time_base.den,
-                  source->time_base.num, source->time_base.den, 65535);
-    encoder->framerate = av_guess_frame_rate(input->format, source, NULL);
-    encoder->sample_aspect_ratio = av_guess_sample_aspect_ratio(input->format, source,
-                                                                (AVFrame *)frame);
-    encoder->color_range = frame->color_range;
-    encoder->color_primaries = frame->color_primaries;
-    encoder->color_trc = frame->color_trc;
-    encoder->colorspace = frame->colorspace;
-    encoder->chroma_sample_location = frame->chroma_location;
-    encoder->field_order = field_order(input, frame);
-    encoder->thread_count = 0;
-    encoder->flags |= AV_CODEC_FLAG_FRAME_DURATION;
-    if (output->format->oformat->flags & AVFMT_GLOBALHEADER)
-        encoder->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-
-    /* HDR10 mastering display and light levels go to the encoder */
-    for (int i = 0; i < frame->nb_side_data; i++) {
-        const AVFrameSideData *data = frame->side_data[i];
-        if (data->type == AV_FRAME_DATA_MASTERING_DISPLAY_METADATA ||
-            data->type == AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)
-            av_frame_side_data_clone(&encoder->decoded_side_data,
-                                     &encoder->nb_decoded_side_data, data, 0);
-    }
-
-    if (!crf && (!strcmp(name, "libx264") || !strcmp(name, "libx265")))
-        crf = "18";
-    if (!strcmp(name, "libx265"))
-        av_opt_set(encoder->priv_data, "x265-params", "log-level=error", 0);
-    if (crf && (ret = set_option(encoder, "crf", crf)) < 0)
-        return ret;
-    if (options->preset && (ret = set_option(encoder, "preset", options->preset)) < 0)
-        return ret;
-
-    ret = avcodec_open2(encoder, codec, NULL);
-    if (ret < 0)
-        return ret;
-    ret = avcodec_parameters_from_context(output->video->codecpar, encoder);
-    if (ret < 0)
-        return ret;
-    output->video->codecpar->field_order = encoder->field_order;
-
-    output->video->time_base = encoder->time_base;
-    output->video->avg_frame_rate = encoder->framerate;
-    output->video->sample_aspect_ratio = encoder->sample_aspect_ratio;
-    output->video->disposition = source->disposition;
-    av_dict_copy(&output->video->metadata, source->metadata, 0);
-    /* players of Apple expect this tag for HEVC in MP4 and MOV */
-    if (codec->id == AV_CODEC_ID_HEVC &&
-        (!strcmp(output->format->oformat->name, "mp4") ||
-         !strcmp(output->format->oformat->name, "mov")))
-        output->video->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
-    return 0;
-}
-
 /* Writes a packet whose timestamps are in the time base `from` */
 static int write_packet(VviOutput *output, AVPacket *packet, int stream, AVRational from)
 {
@@ -261,8 +136,9 @@ static int write_packet(VviOutput *output, AVPacket *packet, int stream, AVRatio
     return av_interleaved_write_frame(output->format, packet);
 }
 
-static int write_copy(VviOutput *output, const VviInput *input, AVPacket *packet)
+static int write_copy(VviOutput *output, AVPacket *packet)
 {
+    const VviInput *input = output->input;
     AVStream *source = input->format->streams[packet->stream_index];
     int64_t shift = av_rescale_q(input->start, AV_TIME_BASE_Q, source->time_base);
 
@@ -273,13 +149,13 @@ static int write_copy(VviOutput *output, const VviInput *input, AVPacket *packet
     return write_packet(output, packet, output->map[packet->stream_index], source->time_base);
 }
 
-int vvi_output_copy(VviOutput *output, const VviInput *input, AVPacket *packet)
+int vvi_output_copy(VviOutput *output, AVPacket *packet)
 {
     /* Some inputs add streams while being read: those are not in the map */
     if (packet->stream_index >= output->map_size || output->map[packet->stream_index] < 0)
         return 0;
     if (output->header_written)
-        return write_copy(output, input, packet);
+        return write_copy(output, packet);
 
     if (output->held_count == HELD_MAX) {
         fputs("vvi: no video picture could be decoded\n", stderr);
@@ -292,12 +168,12 @@ int vvi_output_copy(VviOutput *output, const VviInput *input, AVPacket *packet)
     return 0;
 }
 
-static int write_header(VviOutput *output, const VviInput *input, const VviOptions *options)
+static int write_header(VviOutput *output)
 {
     int ret;
 
     if (!(output->format->oformat->flags & AVFMT_NOFILE)) {
-        ret = avio_open(&output->format->pb, options->output, AVIO_FLAG_WRITE);
+        ret = avio_open(&output->format->pb, output->options->output, AVIO_FLAG_WRITE);
         if (ret < 0)
             return ret;
         output->created = 1;
@@ -308,7 +184,7 @@ static int write_header(VviOutput *output, const VviInput *input, const VviOptio
     output->header_written = 1;
 
     for (int i = 0; i < output->held_count; i++) {
-        ret = write_copy(output, input, output->held[i]);
+        ret = write_copy(output, output->held[i]);
         av_packet_free(&output->held[i]);
         if (ret < 0)
             return ret;
@@ -317,101 +193,107 @@ static int write_header(VviOutput *output, const VviInput *input, const VviOptio
     return 0;
 }
 
-/* Sends a picture to the encoder (NULL drains it) and writes what comes out */
-static int encode(VviOutput *output, const AVFrame *frame)
+/* How to show the pictures: rotation, 3D, 360 degrees */
+static int copy_presentation(AVCodecParameters *to, const AVCodecParameters *from)
 {
-    int ret = avcodec_send_frame(output->encoder, frame);
+    static const enum AVPacketSideDataType types[] = {
+        AV_PKT_DATA_DISPLAYMATRIX, AV_PKT_DATA_STEREO3D, AV_PKT_DATA_SPHERICAL,
+    };
 
-    if (ret < 0)
-        return ret;
-    for (;;) {
-        ret = avcodec_receive_packet(output->encoder, output->packet);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
-            return 0;
-        if (ret < 0)
-            return ret;
-        ret = write_packet(output, output->packet, output->video->index,
-                           output->encoder->time_base);
-        if (ret < 0)
-            return ret;
+    for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++) {
+        const AVPacketSideData *data = av_packet_side_data_get(from->coded_side_data,
+                                                               from->nb_coded_side_data, types[i]);
+        AVPacketSideData *copy;
+
+        if (!data)
+            continue;
+        copy = av_packet_side_data_new(&to->coded_side_data, &to->nb_coded_side_data,
+                                       types[i], data->size, 0);
+        if (!copy)
+            return AVERROR(ENOMEM);
+        memcpy(copy->data, data->data, data->size);
     }
-}
-
-/* Brings a picture to the size and format the encoder was opened with */
-static int convert(VviOutput *output, AVFrame *frame)
-{
-    AVCodecContext *encoder = output->encoder;
-    AVFrame *to;
-    int ret;
-
-    if (frame->width == encoder->width && frame->height == encoder->height &&
-        frame->format == encoder->pix_fmt)
-        return 0;
-
-    if (!output->converted && !(output->converted = av_frame_alloc()))
-        return AVERROR(ENOMEM);
-    to = output->converted;
-    av_frame_unref(to);
-    to->width = encoder->width;
-    to->height = encoder->height;
-    to->format = encoder->pix_fmt;
-    ret = av_frame_get_buffer(to, 0);
-    if (ret < 0)
-        return ret;
-
-    output->scaler = sws_getCachedContext(output->scaler,
-        frame->width, frame->height, frame->format,
-        to->width, to->height, to->format,
-        SWS_BICUBIC | SWS_ACCURATE_RND, NULL, NULL, NULL);
-    if (!output->scaler)
-        return AVERROR(EINVAL);
-    sws_scale(output->scaler, (const uint8_t *const *)frame->data, frame->linesize,
-              0, frame->height, to->data, to->linesize);
-    ret = av_frame_copy_props(to, frame);
-    if (ret < 0)
-        return ret;
-    av_frame_unref(frame);
-    av_frame_move_ref(frame, to);
     return 0;
 }
 
-int vvi_output_picture(VviOutput *output, const VviInput *input,
-                       const VviOptions *options, AVFrame *frame)
+static enum AVCodecID source_codec(const VviOutput *output)
 {
-    int ret;
+    return output->input->format->streams[output->input->video]->codecpar->codec_id;
+}
 
-    if (!output->encoder) {
-        ret = open_encoder(output, input, options, frame);
-        if (ret < 0)
-            return ret;
-        ret = write_header(output, input, options);
-        if (ret < 0)
-            return ret;
-    }
-    ret = convert(output, frame);
+int vvi_output_depth(const VviOutput *output, enum AVPixelFormat pixels, int least)
+{
+    return vvi_encoder_depth(output->options, pixels, least, source_codec(output),
+                             output->format->oformat);
+}
+
+/* Opens the encoder and describes what it makes to the container */
+static int start_video(VviOutput *output, const VviFormat *format)
+{
+    const AVOutputFormat *container = output->format->oformat;
+    const AVStream *source = output->input->format->streams[output->input->video];
+    AVStream *video = output->video;
+    const AVCodecContext *codec;
+    int ret = vvi_encoder_open(&output->encoder, output->options, format,
+                               source_codec(output), container);
+
     if (ret < 0)
         return ret;
+    codec = output->encoder.codec;
+    ret = avcodec_parameters_from_context(video->codecpar, codec);
+    if (ret < 0)
+        return ret;
+    video->codecpar->field_order = format->field_order;
+    ret = copy_presentation(video->codecpar, source->codecpar);
+    if (ret < 0)
+        return ret;
+    video->time_base = codec->time_base;
+    video->avg_frame_rate = codec->framerate;
+    video->sample_aspect_ratio = codec->sample_aspect_ratio;
+    video->disposition = source->disposition;
+    av_dict_copy(&video->metadata, source->metadata, 0);
+    /* players of Apple expect this tag for HEVC in MP4 and MOV */
+    if (codec->codec_id == AV_CODEC_ID_HEVC &&
+        (!strcmp(container->name, "mp4") || !strcmp(container->name, "mov")))
+        video->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+    return 0;
+}
 
-    {
-        AVRational from = input->format->streams[input->video]->time_base;
+/* Encodes a picture (NULL drains the encoder) and writes what comes out */
+static int encode(VviOutput *output, AVFrame *picture)
+{
+    int ret = vvi_encoder_send(&output->encoder, picture);
 
-        frame->duration = av_rescale_q(frame->duration, from, output->encoder->time_base);
-        frame->pts = av_rescale_q(frame->pts, from, output->encoder->time_base);
+    while (ret >= 0) {
+        ret = vvi_encoder_receive(&output->encoder, output->packet);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+            return 0;
+        if (ret >= 0)
+            ret = write_packet(output, output->packet, output->video->index,
+                               output->encoder.codec->time_base);
     }
-    if (output->pictures && frame->pts <= output->last_picture_pts)
-        frame->pts = output->last_picture_pts + 1;
-    output->last_picture_pts = frame->pts;
-    /* the encoder chooses the type of each picture, not the source */
-    frame->pict_type = AV_PICTURE_TYPE_NONE;
-    output->pictures++;
-    return encode(output, frame);
+    return ret;
+}
+
+int vvi_output_start(VviOutput *output, const VviFormat *format, double delay)
+{
+    int ret = start_video(output, format);
+
+    /* the muxer waits that much longer for the pictures before it writes the sound */
+    output->format->max_interleave_delta += (int64_t)(delay * AV_TIME_BASE);
+    return ret < 0 ? ret : write_header(output);
+}
+
+int vvi_output_picture(VviOutput *output, AVFrame *picture)
+{
+    return encode(output, picture);
 }
 
 int vvi_output_finish(VviOutput *output)
 {
     int ret;
 
-    if (!output->encoder) {
+    if (!output->header_written) {
         fputs("vvi: no video picture could be decoded\n", stderr);
         return AVERROR_INVALIDDATA;
     }
@@ -429,9 +311,7 @@ void vvi_output_close(VviOutput *output)
     av_freep(&output->map);
     av_freep(&output->last_dts);
     av_packet_free(&output->packet);
-    av_frame_free(&output->converted);
-    sws_freeContext(output->scaler);
-    avcodec_free_context(&output->encoder);
+    vvi_encoder_close(&output->encoder);
     if (output->format) {
         if (!(output->format->oformat->flags & AVFMT_NOFILE))
             avio_closep(&output->format->pb);

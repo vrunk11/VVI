@@ -1,0 +1,37 @@
+/*
+ * pack.h - between the pixel formats of files and the samples of the chain
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2026 vrunk11
+ */
+#ifndef VVI_PACK_H
+#define VVI_PACK_H
+
+#include "vvi/picture.h"
+#include "rolloff.h"
+
+/* Can the samples of this format be read and written one by one? Not those of
+   palettes, floats and GPU surfaces. */
+int vvi_packable(enum AVPixelFormat pixels);
+
+/* The planar format with the same components and subsampling, and this many
+   bits; `pixels` itself when it has them; AV_PIX_FMT_NONE if there is none */
+enum AVPixelFormat vvi_pixels_with_depth(enum AVPixelFormat pixels, int depth);
+int vvi_pixels_depth(enum AVPixelFormat pixels);
+
+/* Shifts the samples of a picture up. NULL when there is no memory. */
+VviPicture *vvi_unpack(const AVFrame *frame, const VviFormat *format);
+
+/* Shifts them down to the depth of format->pixels, rounding once. The source
+   says the depth they had: full-range white is all ones at every depth, which
+   a shift alone does not give. When format->overflow is set, the ends of the
+   range are rolled off by `strength` before that, whatever the depth. Otherwise,
+   or where it is 0, what is out of range is clipped and the rest is kept. */
+int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFormat source,
+             VviStrength strength, AVFrame *frame);
+
+/* What a picture needs, from the values that go the furthest */
+VviStrength vvi_strength_needed(const VviPicture *picture, const VviFormat *format,
+                                enum AVPixelFormat source);
+
+#endif
