@@ -70,7 +70,7 @@ static int run(VviInput *input, VviOutput *output, VviFifo *queue,
     int ret;
 
     for (;;) {
-        ret = av_read_frame(input->format, packet);
+        ret = vvi_input_read(input, packet);
         if (ret == AVERROR_EOF)
             break;
         if (ret < 0)
@@ -152,6 +152,9 @@ int vvi_transcode(const VviOptions *options)
         if (input.damaged)
             fprintf(stderr, "vvi: warning: %" PRId64 " damaged packets skipped\n",
                     input.damaged);
+        if (input.jumps)
+            fprintf(stderr, "vvi: warning: %" PRId64 " timestamp jumps in the source made continuous\n",
+                    input.jumps);
     }
 
 end:

@@ -81,6 +81,9 @@ int vvi_output_open(VviOutput *output, const VviInput *input, const VviOptions *
     if (ret < 0)
         return ret;
 
+    /* TrueHD in MP4 is standard, but libavformat still calls it experimental */
+    output->format->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+
     output->map_size = from->nb_streams;
     output->map = av_malloc_array(output->map_size, sizeof(*output->map));
     output->held = av_calloc(HELD_MAX, sizeof(*output->held));
@@ -142,6 +145,14 @@ static int set_option(AVCodecContext *encoder, const char *name, const char *val
     return ret;
 }
 
+/* Picture layout to announce in the output, so that players still deinterlace */
+static enum AVFieldOrder field_order(const VviInput *input, const AVFrame *frame)
+{
+    if (frame->flags & AV_FRAME_FLAG_INTERLACED)
+        return frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? AV_FIELD_TT : AV_FIELD_BB;
+    return input->decoder->field_order;
+}
+
 static int open_encoder(VviOutput *output, const VviInput *input,
                         const VviOptions *options, const AVFrame *frame)
 {
@@ -180,6 +191,7 @@ static int open_encoder(VviOutput *output, const VviInput *input,
     encoder->color_trc = frame->color_trc;
     encoder->colorspace = frame->colorspace;
     encoder->chroma_sample_location = frame->chroma_location;
+    encoder->field_order = field_order(input, frame);
     encoder->thread_count = 0;
     encoder->flags |= AV_CODEC_FLAG_FRAME_DURATION;
     if (output->format->oformat->flags & AVFMT_GLOBALHEADER)
@@ -209,6 +221,7 @@ static int open_encoder(VviOutput *output, const VviInput *input,
     ret = avcodec_parameters_from_context(output->video->codecpar, encoder);
     if (ret < 0)
         return ret;
+    output->video->codecpar->field_order = encoder->field_order;
 
     output->video->time_base = encoder->time_base;
     output->video->avg_frame_rate = encoder->framerate;
@@ -227,17 +240,20 @@ static int open_encoder(VviOutput *output, const VviInput *input,
 static int write_packet(VviOutput *output, AVPacket *packet, int stream, AVRational from)
 {
     AVStream *to = output->format->streams[stream];
+    int step = output->format->oformat->flags & AVFMT_TS_NONSTRICT ? 0 : 1;
 
     packet->stream_index = stream;
     packet->pos = -1;
     av_packet_rescale_ts(packet, from, to->time_base);
 
-    /* Muxers refuse timestamps that go backwards, as broken sources have */
+    /* Muxers refuse timestamps that go backwards, as broken sources have. Equal
+       ones are fine where the format allows them: TrueHD packets are shorter
+       than Matroska's millisecond, pushing each one forward would slow the sound. */
     if (packet->dts == AV_NOPTS_VALUE)
         packet->dts = packet->pts;
     if (packet->dts != AV_NOPTS_VALUE && output->last_dts[stream] != AV_NOPTS_VALUE &&
-        packet->dts <= output->last_dts[stream]) {
-        packet->dts = output->last_dts[stream] + 1;
+        packet->dts < output->last_dts[stream] + step) {
+        packet->dts = output->last_dts[stream] + step;
         if (packet->pts != AV_NOPTS_VALUE && packet->pts < packet->dts)
             packet->pts = packet->dts;
     }

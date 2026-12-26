@@ -8,6 +8,18 @@
 
 #include "io.h"
 
+/* Timestamps of one stream going back by more than this restarted; less is
+   ordinary disorder. In AV_TIME_BASE units. */
+#define JUMP_BACK (AV_TIME_BASE / 10)
+/* Timestamps ahead of every stream by more than this leapt */
+#define JUMP_AHEAD (10 * (int64_t)AV_TIME_BASE)
+
+/* In AV_TIME_BASE units */
+typedef struct VviTrack {
+    int64_t end;        /* where the last packet ends, corrected */
+    int64_t offset;     /* correction applied to this stream */
+} VviTrack;
+
 int vvi_input_open(VviInput *input, const char *path)
 {
     AVDictionary *probe = NULL;
@@ -46,6 +58,72 @@ int vvi_input_open(VviInput *input, const char *path)
 
     input->start = input->format->start_time == AV_NOPTS_VALUE ? 0 : input->format->start_time;
     input->next_pts = 0;
+
+    input->tracks = av_calloc(input->format->nb_streams, sizeof(*input->tracks));
+    if (!input->tracks)
+        return AVERROR(ENOMEM);
+    input->track_count = input->format->nb_streams;
+    for (int i = 0; i < input->track_count; i++)
+        input->tracks[i].end = AV_NOPTS_VALUE;
+    return 0;
+}
+
+/* Correction for a packet, in AV_TIME_BASE units. Streams do not cross a jump
+   at the same packet: each one keeps its correction until its own timestamps
+   fit the new one better. */
+static int64_t correction(VviInput *input, const AVPacket *packet, const AVStream *stream)
+{
+    enum AVMediaType type = stream->codecpar->codec_type;
+    int64_t stamp = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
+    int64_t latest = AV_NOPTS_VALUE;
+    VviTrack *track;
+
+    /* Some inputs add streams while being read: those are not followed */
+    if (packet->stream_index >= input->track_count)
+        return input->offset;
+    track = &input->tracks[packet->stream_index];
+    if (stamp == AV_NOPTS_VALUE)
+        return track->offset;
+    stamp = av_rescale_q(stamp, stream->time_base, AV_TIME_BASE_Q);
+
+    for (int i = 0; i < input->track_count; i++)
+        if (input->tracks[i].end != AV_NOPTS_VALUE &&
+            (latest == AV_NOPTS_VALUE || input->tracks[i].end > latest))
+            latest = input->tracks[i].end;
+    if (latest != AV_NOPTS_VALUE &&
+        FFABS(stamp + input->offset - latest) < FFABS(stamp + track->offset - latest))
+        track->offset = input->offset;
+
+    /* Subtitles are too sparse to tell a jump from a silence */
+    if (packet->dts == AV_NOPTS_VALUE ||
+        (type != AVMEDIA_TYPE_VIDEO && type != AVMEDIA_TYPE_AUDIO))
+        return track->offset;
+
+    if ((track->end != AV_NOPTS_VALUE && stamp + track->offset < track->end - JUMP_BACK) ||
+        (latest != AV_NOPTS_VALUE && stamp + track->offset > latest + JUMP_AHEAD)) {
+        track->offset = (track->end != AV_NOPTS_VALUE ? track->end : latest) - stamp;
+        input->offset = track->offset;
+        input->jumps++;
+    }
+    track->end = stamp + track->offset +
+                 av_rescale_q(packet->duration, stream->time_base, AV_TIME_BASE_Q);
+    return track->offset;
+}
+
+int vvi_input_read(VviInput *input, AVPacket *packet)
+{
+    const AVStream *stream;
+    int64_t offset;
+    int ret = av_read_frame(input->format, packet);
+
+    if (ret < 0 || !(input->format->iformat->flags & AVFMT_TS_DISCONT))
+        return ret;
+    stream = input->format->streams[packet->stream_index];
+    offset = av_rescale_q(correction(input, packet, stream), AV_TIME_BASE_Q, stream->time_base);
+    if (packet->pts != AV_NOPTS_VALUE)
+        packet->pts += offset;
+    if (packet->dts != AV_NOPTS_VALUE)
+        packet->dts += offset;
     return 0;
 }
 
@@ -90,6 +168,7 @@ int vvi_input_receive(VviInput *input, AVFrame *frame)
 
 void vvi_input_close(VviInput *input)
 {
+    av_freep(&input->tracks);
     avcodec_free_context(&input->decoder);
     avformat_close_input(&input->format);
 }

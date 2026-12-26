@@ -33,3 +33,14 @@ transcode(1 "no encoder" ${input} ${second} -c:v no-such-encoder)
 if(EXISTS ${second})
     message(FATAL_ERROR "a failed run left ${second}")
 endif()
+
+# timestamps that restart in the middle of a stream, as on DVD, are repaired
+set(part ${WORK}/transcode-part.ts)
+set(joined ${WORK}/transcode-joined.ts)
+transcode(0 "${pictures} pictures written" ${input} ${part} -y -c:v libx264 -preset ultrafast)
+execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${part} ${part}
+                OUTPUT_FILE ${joined} RESULT_VARIABLE result)
+if(NOT result EQUAL 0)
+    message(FATAL_ERROR "cannot join ${part}")
+endif()
+transcode(0 "60 pictures written.*1 timestamp jumps" ${joined} ${second} -y -preset ultrafast)

@@ -56,6 +56,16 @@ jobs:
             --x-install-root="$PWD\vcpkg_installed"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # vcpkg only prints the name of the log that holds the compiler error
+      - name: Upload the vcpkg logs
+        if: failure() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: vcpkg-logs-windows
+          path: vcpkg/buildtrees/*/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Configure, build and test
         shell: pwsh
         run: |

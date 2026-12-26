@@ -20,6 +20,10 @@ typedef struct VviInput {
     int64_t start;      /* first timestamp of the input, in AV_TIME_BASE units */
     int64_t next_pts;   /* expected timestamp of the next picture */
     int64_t damaged;    /* packets the decoder refused */
+    struct VviTrack *tracks; /* timestamps of each stream, see vvi_input_read */
+    int track_count;
+    int64_t offset;     /* correction since the last jump, in AV_TIME_BASE units */
+    int64_t jumps;      /* timestamp jumps repaired */
 } VviInput;
 
 typedef struct VviOutput {
@@ -41,6 +45,9 @@ typedef struct VviOutput {
 } VviOutput;
 
 int vvi_input_open(VviInput *input, const char *path);
+/* Next packet of the file. Timestamps that restart or leap in the middle of a
+   DVD or transport stream are made continuous. Returns 0 or an AVERROR. */
+int vvi_input_read(VviInput *input, AVPacket *packet);
 /* Next decoded picture, timestamps in the video stream's time base, starting
    at the input's start. Returns 0, AVERROR(EAGAIN) when the decoder needs a
    packet, AVERROR_EOF when it is drained, or another error. */

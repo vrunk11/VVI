@@ -45,6 +45,11 @@ cmake -S . -B build %GENERATOR% ^
     -DVVI_COMMIT=%COMMIT% %* || goto :error
 cmake --build build --config Release --parallel || goto :error
 
+rem The FFmpeg libraries are copied by vcpkg, the MinGW runtime they need is not
+if "%TRIPLET%"=="x64-mingw-dynamic" for %%F in (libgcc_s_seh-1 libstdc++-6 libwinpthread-1) do (
+    if exist "%GCC_DIR%\%%F.dll" copy /y "%GCC_DIR%\%%F.dll" build\bin >nul || goto :error
+)
+
 echo Build complete: the program is in build\bin
 exit /b 0
 

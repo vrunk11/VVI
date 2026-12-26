@@ -19,5 +19,11 @@
         "x265"
       ]
     }
+  ],
+  "overrides": [
+    {
+      "name": "dav1d",
+      "version": "1.5.5"
+    }
   ]
 }
