@@ -1,0 +1,90 @@
+# macOS package: the program in bin/ with the FFmpeg shared libraries built by
+# vcpkg in lib/, delivered as a tarball.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Package macOS
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    env:
+      VCPKG_TRIPLET: arm64-osx-dynamic
+      VCPKG_DISABLE_METRICS: 1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve package version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="git-${GITHUB_SHA:0:7}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: brew install ninja nasm pkg-config
+
+      - name: Cache the vcpkg installed tree
+        id: vcpkg-cache
+        uses: actions/cache@v6
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-arm64-osx-dynamic-${{ hashFiles('vcpkg.json') }}
+
+      - name: Build FFmpeg with vcpkg
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A full clone: vcpkg resolves the builtin-baseline of vcpkg.json from its history
+          git clone --quiet https://github.com/microsoft/vcpkg.git vcpkg
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          ./vcpkg/vcpkg install --triplet "$VCPKG_TRIPLET" \
+            --x-manifest-root=. --x-install-root="$PWD/vcpkg_installed"
+
+      - name: Configure, build and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps="$PWD/vcpkg_installed/$VCPKG_TRIPLET"
+          export PKG_CONFIG_PATH="$deps/lib/pkgconfig"
+          export LD_LIBRARY_PATH="$deps/lib" DYLD_LIBRARY_PATH="$deps/lib"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DVVI_COMMIT=${{ steps.version.outputs.version }}
+          cmake --build build --parallel
+          ctest --test-dir build --no-tests=error --output-on-failure
+
+      - name: Assemble and smoke test the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="vvi-${{ steps.version.outputs.version }}-macos-$(uname -m)"
+          cmake --install build --prefix "dist/$name"
+          mkdir -p "dist/$name/lib"
+          cp -a vcpkg_installed/$VCPKG_TRIPLET/lib/*.dylib "dist/$name/lib/"
+          cp README.md LICENSE "dist/$name/"
+          # No library path set: the program must find its libraries by itself
+          "dist/$name/bin/vvi" --version
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vvi-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30

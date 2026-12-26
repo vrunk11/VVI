@@ -1,0 +1,11 @@
+build/
+build-*/
+result
+result-*
+vcpkg/
+vcpkg_installed/
+.ccache/
+*.exe
+*.dll
+*.o
+*.log

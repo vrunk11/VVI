@@ -1,0 +1,117 @@
+# Linux build and test gate, run through the Nix flake so CI uses the toolchain
+# a developer gets from `nix develop`.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Build and Test (Nix)
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  static-checks:
+    name: Static Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # Full history so the header check can diff against the base ref.
+          fetch-depth: 0
+
+      - name: SPDX headers on new source files
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          bash tools/check-spdx-new-files.sh "${base}"
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3 # v31
+        with:
+          nix_path: nixpkgs=channel:nixos-25.11
+
+      - name: Evaluate flake
+        run: nix flake check --no-build --print-build-logs
+
+  nix-package:
+    name: Nix Package Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3 # v31
+        with:
+          nix_path: nixpkgs=channel:nixos-25.11
+
+      - name: Build package
+        run: nix build .# --print-build-logs
+
+      - name: Smoke test the packaged program
+        run: ./result/bin/vvi --version
+
+  test-gate:
+    name: Unit + Functional Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3 # v31
+        with:
+          nix_path: nixpkgs=channel:nixos-25.11
+
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-test-gate-${{ github.sha }}
+          restore-keys: |
+            ccache-test-gate-
+
+      - name: Build, Test and Install
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1G
+        run: |
+          nix develop -c bash -c '
+            set -euo pipefail
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache
+            cmake --build build --parallel
+
+            # A label rename would otherwise empty a slice and turn it green
+            for label in unit functional; do
+              ctest --test-dir build -L "$label" --no-tests=error --output-on-failure \
+                --output-junit "$PWD/build/ctest-results-$label.xml"
+            done
+            unlabelled="$(ctest --test-dir build -N -LE "unit|functional" | grep -c "Test #" || true)"
+            if [ "$unlabelled" -ne 0 ]; then
+              echo "$unlabelled test(s) carry neither the unit nor the functional label"
+              exit 1
+            fi
+
+            cmake --install build --prefix "$PWD/build/staging"
+          '
+
+      - name: Upload Test Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ctest-artifacts
+          if-no-files-found: warn
+          path: |
+            build/ctest-results-*.xml
+            build/Testing/Temporary/LastTest.log

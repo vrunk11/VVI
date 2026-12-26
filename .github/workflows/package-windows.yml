@@ -1,0 +1,100 @@
+# Windows package: built with MSVC, the FFmpeg DLLs from vcpkg beside the
+# program, delivered as a portable ZIP.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Package Windows
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    env:
+      VCPKG_TRIPLET: x64-windows
+      VCPKG_DISABLE_METRICS: 1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve package version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $version = $env:GITHUB_REF_NAME
+          } else {
+            $version = "git-$($env:GITHUB_SHA.Substring(0,7))"
+          }
+          echo "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Cache the vcpkg installed tree
+        id: vcpkg-cache
+        uses: actions/cache@v6
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-x64-windows-${{ hashFiles('vcpkg.json') }}
+
+      # A full clone: vcpkg resolves the builtin-baseline of vcpkg.json from its history
+      - name: Build FFmpeg with vcpkg
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git vcpkg
+          .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\vcpkg\vcpkg.exe install `
+            --triplet $env:VCPKG_TRIPLET `
+            --x-manifest-root=. `
+            --x-install-root="$PWD\vcpkg_installed"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure, build and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vsPath = &"${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+
+          $vcpkgDir = "$PWD\vcpkg_installed\$env:VCPKG_TRIPLET"
+          $env:PKG_CONFIG_PATH = "$vcpkgDir\lib\pkgconfig"
+          $env:PATH = "$vcpkgDir\bin;$env:PATH"
+
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DPKG_CONFIG_EXECUTABLE=$vcpkgDir\tools\pkgconf\pkgconf.exe" `
+            "-DVVI_COMMIT=${{ steps.version.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build --no-tests=error --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Assemble and smoke test the package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "vvi-${{ steps.version.outputs.version }}-windows-x64"
+          $stage = "dist\$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item build\bin\vvi.exe $stage
+          Copy-Item "vcpkg_installed\$env:VCPKG_TRIPLET\bin\*.dll" $stage
+          Copy-Item README.md, LICENSE $stage
+          & "$stage\vvi.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vvi-windows
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 30
