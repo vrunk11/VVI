@@ -11,7 +11,12 @@
       "default-features": false,
       "features": [
         "avcodec",
-        "avformat"
+        "avformat",
+        "dav1d",
+        "gpl",
+        "swscale",
+        "x264",
+        "x265"
       ]
     }
   ]

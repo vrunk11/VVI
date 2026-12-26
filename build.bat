@@ -12,6 +12,13 @@ rem SPDX-FileCopyrightText: 2026 vrunk11
 setlocal
 cd /d "%~dp0"
 
+rem x264's and FFmpeg's configure scripts fail when the compiler or nasm is under
+rem a path with spaces ("C:\Program Files\mingw64"): put the short name of gcc's
+rem directory first on PATH.
+set "GCC_DIR="
+for /f "delims=" %%G in ('where gcc 2^>nul') do if not defined GCC_DIR for %%D in ("%%~dpG.") do set "GCC_DIR=%%~sD"
+if defined GCC_DIR set "PATH=%GCC_DIR%;%PATH%"
+
 set "VCPKG_DIR=%CD%\vcpkg"
 if not exist "%VCPKG_DIR%\.git" (
     git clone https://github.com/microsoft/vcpkg.git "%VCPKG_DIR%" || goto :error
