@@ -49,7 +49,7 @@ static VviFormat format_of(const Case *test)
 {
     VviFormat format = {
         .width = 128, .height = 96, .pixels = test->pixels,
-        .time_base = { 1, 1000 }, .frame_rate = { 25, 1 }, .sample_aspect = { 1, 1 },
+        .frame_rate = { 25, 1 }, .sample_aspect = { 1, 1 },
         .field_order = AV_FIELD_PROGRESSIVE,
         .color = {
             .range = test->range, .primaries = test->primaries,
@@ -159,8 +159,8 @@ static int round_trip(const Case *test)
         if (i < PICTURES) {
             CHECK(picture = frame_new(format.pixels, format.width, format.height, grey));
             vvi_color_apply(&format.color, picture);
-            picture->pts = i * 40;
-            picture->duration = 40;
+            picture->pts = i * (VVI_TICKS / 25);
+            picture->duration = VVI_TICKS / 25;
         }
         CHECK(vvi_encoder_send(&encoder, picture) >= 0);
         av_frame_free(&picture);
@@ -214,6 +214,11 @@ int main(void)
     failures += choice(AV_CODEC_ID_HEVC, AV_PIX_FMT_YUV420P10, "mp4", "libx265");
     failures += choice(AV_CODEC_ID_MPEG2VIDEO, AV_PIX_FMT_YUV420P, "matroska", "libx265");
     failures += choice(AV_CODEC_ID_PRORES, AV_PIX_FMT_YUV422P10, "matroska", "prores_ks");
+    /* a lossless source stays in its codec where it can */
+    failures += choice(AV_CODEC_ID_V210, AV_PIX_FMT_YUV422P10, "mov", "v210");
+    failures += choice(AV_CODEC_ID_V210, AV_PIX_FMT_YUV422P10, "matroska", "v210");
+    failures += choice(AV_CODEC_ID_HUFFYUV, AV_PIX_FMT_YUV422P, "matroska", "huffyuv");
+    failures += choice(AV_CODEC_ID_FFV1, AV_PIX_FMT_YUV420P, "matroska", "ffv1");
     /* 12 bits are beyond x264 */
     failures += choice(AV_CODEC_ID_H264, AV_PIX_FMT_YUV420P12, "matroska", "libx265");
     /* an encoder that would need a conversion is refused */
@@ -229,16 +234,16 @@ int main(void)
     }
     /* more bits: the fewest the same encoder takes */
     {
-        const AVOutputFormat *mkv = av_guess_format("matroska", NULL, NULL);
-        const VviOptions usual = { 0 }, lossless = { .video_codec = "ffv1" };
-        const VviOptions raw = { .video_codec = "rawvideo" };
+        const AVCodec *x264 = avcodec_find_encoder_by_name("libx264");
+        const AVCodec *x265 = avcodec_find_encoder_by_name("libx265");
+        const AVCodec *ffv1 = avcodec_find_encoder_by_name("ffv1");
+        const AVCodec *raw = avcodec_find_encoder_by_name("rawvideo");
 
-        CHECK(vvi_encoder_depth(&usual, AV_PIX_FMT_YUV420P, 9, AV_CODEC_ID_H264, mkv) == 10);
-        CHECK(vvi_encoder_depth(&usual, AV_PIX_FMT_YUV420P10, 12, AV_CODEC_ID_HEVC, mkv) == 12);
-        CHECK(vvi_encoder_depth(&usual, AV_PIX_FMT_YUV420P12, 14, AV_CODEC_ID_HEVC, mkv) == 0);
-        CHECK(vvi_encoder_depth(&lossless, AV_PIX_FMT_YUV420P, 9, AV_CODEC_ID_H264, mkv) == 9);
-        CHECK(vvi_encoder_depth(&raw, AV_PIX_FMT_YUV420P, 9, AV_CODEC_ID_H264, mkv) == 9);
-        CHECK(vvi_encoder_depth(&usual, AV_PIX_FMT_YUV420P16, 17, AV_CODEC_ID_FFV1, mkv) == 0);
+        CHECK(vvi_encoder_match(x264, AV_PIX_FMT_YUV420P9).pixels == AV_PIX_FMT_YUV420P10);
+        CHECK(vvi_encoder_match(x265, AV_PIX_FMT_YUV420P12).pixels == AV_PIX_FMT_YUV420P12);
+        CHECK(vvi_encoder_match(x265, AV_PIX_FMT_YUV420P14).loss > 0);
+        CHECK(vvi_encoder_match(ffv1, AV_PIX_FMT_YUV420P9).pixels == AV_PIX_FMT_YUV420P9);
+        CHECK(vvi_encoder_match(raw, AV_PIX_FMT_YUV420P9).pixels == AV_PIX_FMT_YUV420P9);
     }
     return failures != 0;
 }

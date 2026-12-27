@@ -44,8 +44,10 @@ static int mirror_process(void *state, VviPicture *picture, VviNext *next)
 }
 
 /* Multiplies by a fraction */
-static int gain_open(void *state, const void *settings, const VviFormat *in, VviFormat *out)
+static int gain_open(void *state, const void *settings, const VviFormat *in,
+                     const VviFormat *target, VviFormat *out)
 {
+    (void)target;
     const AVRational by = *(const AVRational *)settings;
 
     (void)in;
@@ -128,8 +130,10 @@ static int check_mirror(enum AVPixelFormat pixels, int bits)
 
 /* Goes far beyond black and white in the last line, which asks for the whole
    curve, and changes nothing else */
-static int bold_open(void *state, const void *settings, const VviFormat *in, VviFormat *out)
+static int bold_open(void *state, const void *settings, const VviFormat *in,
+                     const VviFormat *target, VviFormat *out)
 {
+    (void)target;
     (void)state;
     (void)settings;
     (void)in;

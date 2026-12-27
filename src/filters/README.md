@@ -27,7 +27,21 @@ Rules:
   `open`, and so does one that goes below black; the output then gets one more bit when it can, and
   [rolloff.h](../core/rolloff.h) brings back what is beyond. In 32 bits there is room for twice
   the value of white, and as far below black: a step that could go further stops there.
+- `open` also gets `target`, the format wanted in the end. For each thing that differs from it
+  (`vvi_differences()`: layout, matrix, light, rate), a step converts if that is its job or if it
+  can do it better on the way, and says so in `out`; else it passes the pictures on, and the next
+  one may do it. What nobody did goes to our own converters, `VviConverter`, each with its
+  conditions, then to the default conversion of the end of the chain, which is not a filter: it
+  takes the pictures as they are written, after the depth is reduced
+  ([chroma.h](../core/chroma.h), for the subsampling of chroma). FFmpeg does what is left.
 - The colorimetry follows on its own. A step that changes it, HDR to SDR for example, sets
   `out->color` in `open`. `vvi_picture_new()` makes a picture that keeps everything else.
-- Each picture keeps its own timestamp and duration; a step that adds pictures dates them.
+- A step that sends one picture for each one it receives has nothing to do about time. The others:
+  - timestamps and durations are in `VVI_TIME_BASE`, exact for every usual rate, and any mix of
+    rates may come in: never deduce a time from the rate;
+  - `vvi_picture_part()` shares the time of a picture between several, `vvi_picture_extend()` makes
+    one last for those it replaces;
+  - announce the new rate in `out->frame_rate`, and set `out->variable_rate` when pictures no
+    longer follow each other at it. This is what the file says, never what places the pictures;
+  - each picture starts after the one before; the program stops and names a step that breaks this.
 - A step that holds pictures back sends them in `finish`.

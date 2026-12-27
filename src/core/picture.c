@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include <libavutil/common.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
 
@@ -81,4 +82,20 @@ void vvi_picture_free(VviPicture *picture)
     for (int i = 0; i < picture->count; i++)
         av_free(picture->planes[i].data);
     av_free(picture);
+}
+
+void vvi_picture_part(VviPicture *picture, int part, int parts)
+{
+    AVFrame *info = picture->info;
+    /* both ends are rounded, so that the parts always touch */
+    const int64_t start = av_rescale(info->duration, part, parts);
+    const int64_t end = av_rescale(info->duration, part + 1, parts);
+
+    info->pts += start;
+    info->duration = end - start;
+}
+
+void vvi_picture_extend(VviPicture *picture, const VviPicture *replaced)
+{
+    picture->info->duration = replaced->info->pts + replaced->info->duration - picture->info->pts;
 }

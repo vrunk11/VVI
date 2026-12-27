@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: 2026 vrunk11
  */
+#include <math.h>
+
 #include "input.h"
 
 int vvi_input_open(VviInput *input, const char *path)
@@ -43,7 +45,9 @@ int vvi_input_open(VviInput *input, const char *path)
         return ret;
 
     input->start = input->format->start_time == AV_NOPTS_VALUE ? 0 : input->format->start_time;
+    input->stretch = (AVRational){ 1, 1 };
     input->next_pts = 0;
+    input->last_pts = AV_NOPTS_VALUE;
 
     return vvi_timeline_open(&input->timeline, input->format->nb_streams);
 }
@@ -75,6 +79,11 @@ int vvi_input_read(VviInput *input, AVPacket *packet)
     return 0;
 }
 
+void vvi_input_keep_packets(VviInput *input)
+{
+    input->format->flags |= AVFMT_FLAG_GENPTS;
+}
+
 int vvi_input_send(VviInput *input, const AVPacket *packet)
 {
     int ret = avcodec_send_packet(input->decoder, packet);
@@ -90,6 +99,7 @@ int vvi_input_send(VviInput *input, const AVPacket *packet)
 int vvi_input_receive(VviInput *input, AVFrame *frame)
 {
     AVStream *stream = input->format->streams[input->video];
+    const AVRational unit = av_mul_q(stream->time_base, input->stretch);
     int64_t pts, duration;
     int ret = avcodec_receive_frame(input->decoder, frame);
 
@@ -100,18 +110,63 @@ int vvi_input_receive(VviInput *input, AVFrame *frame)
     if (pts == AV_NOPTS_VALUE)
         pts = input->next_pts;
     else
-        pts -= av_rescale_q(input->start, AV_TIME_BASE_Q, stream->time_base);
+        pts = av_rescale_q(pts - av_rescale_q(input->start, AV_TIME_BASE_Q, stream->time_base),
+                           unit, VVI_TIME_BASE);
+    /* broken sources go backwards or repeat themselves */
+    if (input->last_pts != AV_NOPTS_VALUE && pts <= input->last_pts)
+        pts = input->last_pts + 1;
 
-    duration = frame->duration;
+    duration = av_rescale_q(frame->duration, unit, VVI_TIME_BASE);
     if (duration <= 0) {
         AVRational rate = av_guess_frame_rate(input->format, stream, frame);
         duration = rate.num > 0 && rate.den > 0
-                 ? av_rescale_q(1, av_inv_q(rate), stream->time_base) : 1;
+                 ? av_rescale_q(1, av_mul_q(av_inv_q(rate), input->stretch), VVI_TIME_BASE) : 1;
     }
     frame->pts = pts;
     frame->duration = duration;
+    input->last_pts = pts;
     input->next_pts = pts + duration;
     return 0;
+}
+
+AVRational vvi_input_rate(const VviInput *input)
+{
+    AVStream *stream = input->format->streams[input->video];
+    const AVRational rate = av_guess_frame_rate(input->format, stream, NULL);
+    const AVRational average = stream->avg_frame_rate;
+
+    /* A film moved to another cadence without being encoded again still has the old rate
+       inside its video: the timestamps are right, 1/1000 away */
+    if (rate.num > 0 && average.num > 0) {
+        const double moved = fabs(av_q2d(average) / av_q2d(rate) - 1);
+
+        if (moved > 0.0008 && moved < 0.0012)
+            return average;
+    }
+    return rate;
+}
+
+/* Does the file say that its rate changes? The average is then not the rate
+   that its timestamps are made of, nor half of it as with interlaced pictures. */
+static int variable(const AVStream *stream)
+{
+    const double base = av_q2d(stream->r_frame_rate), average = av_q2d(stream->avg_frame_rate);
+
+    if (stream->r_frame_rate.num <= 0 || stream->avg_frame_rate.num <= 0)
+        return 0;
+    return fabs(base / average - 1) > 0.005 && fabs(base / average - 2) > 0.01;
+}
+
+int vvi_input_is_variable(const VviInput *input)
+{
+    return variable(input->format->streams[input->video]);
+}
+
+AVRational vvi_input_base_rate(const VviInput *input)
+{
+    const AVStream *stream = input->format->streams[input->video];
+
+    return variable(stream) ? stream->r_frame_rate : vvi_input_rate(input);
 }
 
 VviFormat vvi_input_format(const VviInput *input, const AVFrame *frame)
@@ -121,12 +176,14 @@ VviFormat vvi_input_format(const VviInput *input, const AVFrame *frame)
         .width = frame->width,
         .height = frame->height,
         .pixels = frame->format,
-        .time_base = stream->time_base,
-        .frame_rate = av_guess_frame_rate(input->format, stream, NULL),
+        .variable_rate = variable(stream),
         .sample_aspect = av_guess_sample_aspect_ratio(input->format, stream, (AVFrame *)frame),
         .field_order = input->decoder->field_order,
         .color = vvi_color_of(frame),
     };
+    const AVRational rate = vvi_input_rate(input);
+
+    format.frame_rate = rate.num > 0 && rate.den > 0 ? av_div_q(rate, input->stretch) : rate;
 
     /* these formats are the full-range ones, whether the frame says it or not */
     if (frame->format == AV_PIX_FMT_YUVJ420P || frame->format == AV_PIX_FMT_YUVJ422P ||

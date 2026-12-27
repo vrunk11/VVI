@@ -23,10 +23,63 @@ endfunction()
 
 transcode(0 "${pictures} pictures written" ${input} ${first} -preset ultrafast)
 transcode(0 "${pictures} pictures written" ${first} ${second} -c:v libx264 -preset ultrafast)
+# nothing changes the pictures: the video is kept whole, or lossless
+transcode(0 "copied" ${input} ${second}.mkv -y)
+# decoded in another order than shown, which AVI does not hold
+transcode(0 "written" ${input} ${second}.b.mkv -y -c:v libx264)
+transcode(0 "with ffv1" ${second}.b.mkv ${second}.avi -y)
+transcode(0 "copied" ${second}.avi ${second}.mkv -y)
+transcode(0 "${pictures} pictures written.*copied" ${first} ${second} -y)
+transcode(0 "copied" ${second} ${second}.mkv -y -c:v copy)
+transcode(0 "copied" ${second} ${second}.ts -y)
+transcode(0 "copied" ${second}.ts ${second}.mkv -y)
+transcode(0 "with libx265" ${input} ${second}.ts -y)
+# what cannot be done as asked is done without loss
+transcode(0 "cannot hold ffv1.*with libx265" ${input} ${second}.ts -y -c:v ffv1)
+transcode(0 "as it is.*with libx265" ${input} ${second}.ts -y -c:v copy)
+transcode(0 "cannot hold ffv1.*, copied" ${second}.ts ${second}.again.ts -y -c:v ffv1)
+# where nothing is, the user decides; without a console, vvi stops
+transcode(1 "the video.*cannot be kept whole.*-fallback mkv" ${input} ${second}.webm -y)
+transcode(1 "the video.*cannot be kept whole" ${input} ${second}.webm -y -fallback stop)
+file(REMOVE ${second}.mkv)
+transcode(0 "written to ${second}.mkv, copied" ${input} ${second}.webm -y -fallback mkv)
+transcode(1 "exists" ${input} ${second}.webm -fallback mkv)
+# a container that vvi knows nothing about is not trusted with the pictures
+transcode(1 "cannot be kept whole in flac" ${input} ${second}.flac -y)
+# H.264 is laid out in another way in AVI
+transcode(0 "with libx264" ${input} ${first} -y -c:v libx264 -preset ultrafast)
+transcode(0 "copied" ${first} ${second}.avi -y)
+transcode(1 "copy leaves the pictures" ${first} ${second} -y -c:v copy -crf 20)
+transcode(0 "written" ${first} ${second} -y -preset ultrafast)
 # another depth
 transcode(0 "with libx264" ${input} ${first} -y -c:v libx264 -preset ultrafast -depth 10)
 transcode(0 "with ffv1" ${input} ${first} -y -c:v ffv1 -depth 9 -precision 64)
-transcode(1 "does not take" ${input} ${second} -y -c:v libx264 -depth 12)
+transcode(1 "does not take 4:2:0, 12 bits.*is 4:2:0, 10 bits.*-fallback convert" ${input} ${second}
+          -y -c:v libx264 -depth 12)
+transcode(0 "with some loss.*with libx264" ${input} ${second} -y -c:v libx264 -depth 12
+          -fallback convert)
+# colours the encoder does not have: better ones, or worse ones if the user accepts them
+string(REPEAT "A" 8192 picture)
+foreach(layout IN ITEMS 422 411)
+    set(video "YUV4MPEG2 W64 H64 F25:1 Ip A1:1 C${layout}\n")
+    foreach(i RANGE 1 5)
+        if(layout EQUAL 422)
+            string(APPEND video "FRAME\n${picture}")
+        else()
+            string(SUBSTRING "${picture}" 0 6144 smaller)
+            string(APPEND video "FRAME\n${smaller}")
+        endif()
+    endforeach()
+    file(WRITE ${WORK}/transcode-${layout}.y4m "${video}")
+endforeach()
+transcode(0 "with ffv1" ${WORK}/transcode-411.y4m ${first} -y -c:v ffv1)
+transcode(0 "libx265 does not take 4:1:1, 8 bits, it gets 4:2:2, 8 bits" ${WORK}/transcode-411.y4m
+          ${first} -y -crf 20)
+transcode(0 "prores_ks does not take 4:2:0, 8 bits, it gets 4:2:2, 10 bits" ${input} ${first} -y
+          -c:v prores_ks)
+transcode(1 "mpeg4 does not take 4:2:2, 8 bits, the closest it takes is 4:2:0, 8 bits.*convert"
+          ${WORK}/transcode-422.y4m ${first} -y -c:v mpeg4)
+transcode(0 "with mpeg4" ${WORK}/transcode-422.y4m ${first} -y -c:v mpeg4 -fallback convert)
 transcode(0 "${pictures} pictures written" ${input} ${first} -y -preset ultrafast)
 # an existing output is only replaced on demand, and never the input
 transcode(1 "exists" ${input} ${first})
@@ -38,6 +91,31 @@ transcode(1 "no encoder" ${input} ${second} -c:v no-such-encoder)
 if(EXISTS ${second})
     message(FATAL_ERROR "a failed run left ${second}")
 endif()
+
+# the container: Matroska unless the name or -f says otherwise, whatever the source
+function(starts_with file pattern)
+    file(READ ${file} head LIMIT 12 HEX)
+    if(NOT head MATCHES "^${pattern}")
+        message(FATAL_ERROR "${file} is not in the expected container: ${head}")
+    endif()
+endfunction()
+set(matroska "1a45dfa3")
+set(iso "........66747970")
+set(name ${WORK}/transcode-container)
+file(COPY_FILE ${input} ${name}.y4m)
+transcode(0 "written to ${name}.vvi.mkv" ${name}.y4m -y -preset ultrafast)
+starts_with(${name}.vvi.mkv ${matroska})
+transcode(0 "written to ${name}.vvi.mp4" ${name}.y4m -y -f mp4 -preset ultrafast)
+starts_with(${name}.vvi.mp4 ${iso})
+# from MP4 it is Matroska again
+transcode(0 "written to ${name}.vvi.vvi.mkv" ${name}.vvi.mp4 -y -preset ultrafast)
+starts_with(${name}.vvi.vvi.mkv ${matroska})
+transcode(0 "written to ${name}.vvi.ts" ${name}.y4m -y -f mpegts -preset ultrafast)
+starts_with(${name}.vvi.ts "47")
+transcode(0 "written" ${name}.y4m ${name} -y -preset ultrafast)
+starts_with(${name} ${matroska})
+transcode(0 "written" ${name}.y4m ${name}.mp4 -y -f matroska -preset ultrafast)
+starts_with(${name}.mp4 ${matroska})
 
 # timestamps that restart in the middle of a stream, as on DVD, are repaired
 set(part ${WORK}/transcode-part.ts)

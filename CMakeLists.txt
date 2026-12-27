@@ -9,28 +9,39 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(VVI_COMMIT "unknown" CACHE STRING "Commit reported by vvi --version")
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libswresample libswscale libavutil)
 
 if(MSVC)
     add_compile_options(/W3)
 else()
     add_compile_options(-Wall -Wextra)
+    # floats are only compared to choose a value: several at once, then
+    set_source_files_properties(src/core/pack.c PROPERTIES COMPILE_OPTIONS -fno-trapping-math)
 endif()
 
 add_library(libvvi STATIC
     src/core/chain.c
+    src/core/chroma.c
+    src/core/combine.c
+    src/core/convert.c
     src/core/fifo.c
     src/core/format.c
     src/core/pack.c
     src/core/picture.c
     src/core/rolloff.c
+    src/core/cadence.c
     src/core/transcode.c
     src/core/version.c
     src/core/window.c
+    src/io/container.c
     src/io/encoder.c
+    src/io/fallback.c
     src/io/input.c
     src/io/output.c
+    src/io/pixels.c
     src/io/platform.c
+    src/io/sound.c
+    src/io/sound_reader.c
     src/io/timeline.c)
 set_target_properties(libvvi PROPERTIES OUTPUT_NAME vvi)
 target_include_directories(libvvi PUBLIC include)
@@ -63,12 +74,19 @@ install(TARGETS vvi RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 include(CTest)
 if(BUILD_TESTING)
     # tests/unit/test_<name>.c
-    foreach(name IN ITEMS version fifo chain timeline rolloff window pack encoder)
+    foreach(name IN ITEMS version fifo chain timeline rolloff window pack encoder cadence sound
+            pixels chroma combine)
         add_executable(test_${name} tests/unit/test_${name}.c)
         target_link_libraries(test_${name} PRIVATE libvvi)
         add_test(NAME ${name} COMMAND test_${name})
         set_tests_properties(${name} PROPERTIES LABELS unit)
     endforeach()
+
+    # a whole file made by the test, with sound, subtitles and chapters
+    add_executable(test_follow tests/test_follow.c)
+    target_link_libraries(test_follow PRIVATE libvvi)
+    add_test(NAME follow COMMAND test_follow ${CMAKE_BINARY_DIR}/follow)
+    set_tests_properties(follow PROPERTIES LABELS functional)
 
     add_test(NAME cli_exit_codes
         COMMAND ${CMAKE_COMMAND} -DVVI=$<TARGET_FILE:vvi>

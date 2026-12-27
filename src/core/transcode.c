@@ -5,29 +5,39 @@
  * SPDX-FileCopyrightText: 2026 vrunk11
  */
 #include <stdio.h>
+#include <string.h>
 #include <inttypes.h>
 
+#include <libavutil/avstring.h>
 #include <libavutil/avutil.h>
+#include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
 
 #include "vvi/chain.h"
 #include "vvi/fifo.h"
 #include "vvi/transcode.h"
+#include "../io/container.h"
 #include "../io/input.h"
 #include "../io/output.h"
 #include "../io/platform.h"
 #include "pack.h"
+#include "cadence.h"
 
 /* Pictures the queue holds between the decoder and the chain */
 #define QUEUE_PICTURES 8
 
 /* input -> queue -> chain -> output */
 typedef struct Job {
-    const VviOptions *options;
+    VviOptions options;
     VviInput input;
     VviFifo *queue;
     VviFormat format;           /* of the pictures entering the chain */
     VviChain *chain;
+    char *mkv;                  /* name of the output when it becomes Matroska */
+    int copies_video;           /* its packets go straight to the output */
+    const AVCodec *encoder;     /* the one chosen for the pictures */
+    enum AVPixelFormat source;  /* what it was chosen for */
+    enum AVPixelFormat pixels;  /* what it gets */
     int chain_opened;
     int color_changed;          /* said once */
     VviOutput output;
@@ -53,36 +63,93 @@ static int write_picture(void *context, const VviFormat *format, AVFrame *pictur
 
     (void)format;
     if (ret < 0)
-        return report("cannot write", job->options->output, ret);
-    if (job->options->progress && pictures % 25 == 0)
+        return report("cannot write", job->options.output, ret);
+    if (job->options.progress && pictures % 25 == 0)
         fprintf(stderr, "\r%" PRId64 " pictures", pictures);
     return 0;
 }
 
-/* Opens the chain. It gives the fewest bits that lose nothing: another depth is
-   asked of it when the user wants one, or when the encoder does not have that. */
+/* Chooses the encoder and the pixels it gets: those of the source, at the depth asked for,
+   or better ones. Worse ones are for the user to accept. */
+static int choose_pixels(Job *job, enum AVPixelFormat source)
+{
+    const int depth = job->options.depth;
+    const enum AVPixelFormat wanted = depth ? vvi_pixels_with_depth(source, depth) : source;
+    char from[64], to[64], problem[240];
+    VviEncoderChoice choice;
+
+    if (wanted == AV_PIX_FMT_NONE) {
+        fprintf(stderr, "vvi: no %d-bit format is like %s\n", depth, av_get_pix_fmt_name(source));
+        return AVERROR(ENOSYS);
+    }
+    choice = vvi_output_choose(&job->output, wanted);
+    job->source = source;
+    if (!choice.codec) {
+        /* unknown name: opening it says so */
+        job->pixels = wanted;
+        return 0;
+    }
+    vvi_pixels_describe(wanted, from, sizeof(from));
+    vvi_pixels_describe(choice.match.pixels, to, sizeof(to));
+    if (choice.match.loss) {
+        snprintf(problem, sizeof(problem), "%s does not take %s, the closest it takes is %s",
+                 choice.codec->name, from, to);
+        if (!vvi_accepts_conversion(&job->options, problem))
+            return AVERROR(EINVAL);
+    } else if (choice.match.gain) {
+        fprintf(stderr, "vvi: %s does not take %s, it gets %s\n", choice.codec->name, from, to);
+    }
+    job->encoder = choice.codec;
+    job->pixels = choice.match.pixels;
+    return 0;
+}
+
+/* What the encoder gets. The colorimetry only changes with the kind of pixels. */
+static VviFormat target_of(const Job *job)
+{
+    VviFormat target = job->format;
+
+    target.pixels = job->pixels;
+    target.frame_rate = (AVRational){ 0, 1 };
+    vvi_pixels_adapt_color(job->format.pixels, &target);
+    return target;
+}
+
+/* Opens the chain. When processing goes beyond black and white, the encoder gets the fewest
+   more bits it has that lose nothing. */
 static int open_chain(Job *job)
 {
-    const VviFormat *format = vvi_chain_format(job->chain);
-    int depth = job->options->depth;
-    int ret = vvi_chain_open(job->chain, &job->format, job->options->bits);
+    const int source = vvi_pixels_depth(job->format.pixels);
+    VviFormat target;
+    int ret;
 
-    if (ret < 0)
+    /* the decoder may only know now */
+    if (job->format.pixels != job->source &&
+        (ret = choose_pixels(job, job->format.pixels)) < 0)
         return ret;
-    if (!depth && format->overflow) {
-        const int source = vvi_pixels_depth(job->format.pixels);
+    if (job->encoder)
+        job->options.video_codec = job->encoder->name;
+    target = target_of(job);
+    if ((ret = vvi_chain_set_target(job->chain, &target)) < 0 ||
+        (ret = vvi_chain_open(job->chain, &job->format, job->options.bits)) < 0)
+        return ret;
+    if (!job->options.depth && job->encoder && vvi_chain_format(job->chain)->overflow) {
+        const VviMatch match = vvi_encoder_match(job->encoder, vvi_chain_pixels(job->chain));
 
-        depth = vvi_output_depth(&job->output, vvi_pixels_with_depth(format->pixels, source),
-                                 vvi_pixels_depth(format->pixels));
-        if (!depth)
-            depth = source;
-        if (depth <= source)
+        if (match.pixels != AV_PIX_FMT_NONE && !match.loss)
+            target.pixels = match.pixels;
+        if (vvi_pixels_depth(target.pixels) > vvi_pixels_depth(job->pixels))
+            fprintf(stderr, "vvi: %d bits in the output, for what processing adds\n",
+                    vvi_pixels_depth(target.pixels));
+        if (vvi_pixels_depth(target.pixels) <= source)
             fputs("vvi: warning: no more bits than in the source: where processing goes beyond "
                   "black and white, some levels next to them become one\n", stderr);
+        if ((ret = vvi_chain_set_target(job->chain, &target)) < 0)
+            return ret;
     }
-    if (job->options->window)
-        vvi_chain_set_window(job->chain, job->options->window);
-    return depth ? vvi_chain_set_depth(job->chain, depth) : 0;
+    if (job->options.window)
+        vvi_chain_set_window(job->chain, job->options.window);
+    return 0;
 }
 
 static int process(Job *job, AVFrame *picture)
@@ -94,12 +161,12 @@ static int process(Job *job, AVFrame *picture)
         job->format = vvi_input_format(&job->input, picture);
         ret = open_chain(job);
         if (ret < 0)
-            return report("cannot process", job->options->input, ret);
+            return report("cannot process", job->options.input, ret);
         job->chain_opened = 1;
         ret = vvi_output_start(&job->output, vvi_chain_format(job->chain),
                                vvi_chain_delay(job->chain));
         if (ret < 0)
-            return report("cannot write", job->options->output, ret);
+            return report("cannot write", job->options.output, ret);
     }
     /* the encoder cannot change format on the way, and nothing here converts */
     if (picture->width != job->format.width || picture->height != job->format.height ||
@@ -146,7 +213,7 @@ static int collect(Job *job)
         if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
             return 0;
         if (ret < 0)
-            return report("cannot decode", job->options->input, ret);
+            return report("cannot decode", job->options.input, ret);
         if (vvi_fifo_full(job->queue) && (ret = drain(job)) < 0)
             return ret;
         ret = vvi_fifo_push(job->queue, job->frame);
@@ -161,7 +228,7 @@ static int decode(Job *job, const AVPacket *packet)
     int ret = vvi_input_send(&job->input, packet);
 
     if (ret < 0)
-        return report("cannot decode", job->options->input, ret);
+        return report("cannot decode", job->options.input, ret);
     ret = collect(job);
     return ret < 0 ? ret : drain(job);
 }
@@ -172,41 +239,186 @@ static int run(Job *job)
     int ret;
 
     while ((ret = vvi_input_read(&job->input, job->packet)) >= 0) {
-        if (job->packet->stream_index == job->input.video) {
+        if (job->packet->stream_index == job->input.video && !job->copies_video) {
             ret = decode(job, job->packet);
         } else {
             ret = vvi_output_copy(&job->output, job->packet);
             if (ret < 0)
-                report("cannot write", job->options->output, ret);
+                report("cannot write", job->options.output, ret);
+            else if (job->options.progress && job->copies_video &&
+                     job->packet->stream_index == job->input.video &&
+                     job->output.copied % 250 == 0)
+                fprintf(stderr, "\r%" PRId64 " pictures", job->output.copied);
         }
         av_packet_unref(job->packet);
         if (ret < 0)
             return ret;
     }
     if (ret != AVERROR_EOF)
-        return report("cannot read", job->options->input, ret);
+        return report("cannot read", job->options.input, ret);
 
     /* end of the input: empty the decoder and the queue, the chain, the encoder */
-    ret = decode(job, NULL);
+    ret = job->copies_video ? 0 : decode(job, NULL);
     if (ret < 0)
         return ret;
     if (job->chain_opened && (ret = vvi_chain_finish(job->chain)) < 0)
-        return report("cannot process", job->options->input, ret);
+        return report("cannot process", job->options.input, ret);
     ret = vvi_output_finish(&job->output);
     if (ret < 0)
-        return report("cannot finish", job->options->output, ret);
+        return report("cannot finish", job->options.output, ret);
     return 0;
+}
+
+/* Finds how the times of the source change to reach the variant asked for */
+static int set_cadence(Job *job)
+{
+    const AVRational rate = vvi_input_rate(&job->input);
+    AVRational stretch;
+
+    if (vvi_cadence(job->options.cadence, vvi_input_base_rate(&job->input), &stretch) < 0) {
+        fprintf(stderr, "vvi: %s is neither at a whole rate nor at 1000/1001 of one, -cadence "
+                "cannot be applied\n", job->options.input);
+        return AVERROR(EINVAL);
+    }
+    if (stretch.num == stretch.den) {
+        fprintf(stderr, "vvi: the cadence of the source is already %s\n", job->options.cadence);
+        return 0;
+    }
+    job->input.stretch = stretch;
+    fprintf(stderr, "vvi: from %.6g to %.6g pictures per second, sound, subtitles and chapters "
+            "follow\n", av_q2d(rate), av_q2d(rate) / av_q2d(stretch));
+    return 0;
+}
+
+/* The video cannot be written as it is: it is encoded without loss, and the user only has
+   to choose when this container has nothing for that */
+static int encode_unchanged(Job *job)
+{
+    VviOptions *options = &job->options;
+    const AVOutputFormat *container = job->output.format->oformat;
+    const enum AVPixelFormat pixels = job->input.decoder->pix_fmt;
+    const enum AVCodecID source = job->input.decoder->codec_id;
+    const char *lossless = vvi_encoder_lossless(pixels, source, container);
+    VviProblem problem = { .container = container->name };
+
+    options->crf = NULL;
+    options->lossless = lossless != NULL;
+    options->video_codec = lossless;
+    if (lossless)
+        return 0;
+    options->video_codec = problem.lossy = vvi_encoder_lossy(pixels, source, container);
+    snprintf(problem.track, sizeof(problem.track), "the video (%s)", avcodec_get_name(source));
+    switch (vvi_fallback(options, &problem)) {
+    case VVI_LOSSY:
+        options->crf = VVI_CRF_HIGHEST;
+        return 0;
+    case VVI_MKV:
+        options->video_codec = NULL;
+        return VVI_ERROR_USE_MKV;
+    default:
+        return AVERROR(EINVAL);
+    }
+}
+
+/* Pictures that nothing changes keep the video of the source, with new times at most.
+   Where the container cannot take it, they are encoded without loss. */
+static int choose_video(Job *job)
+{
+    VviOptions *options = &job->options;
+    const AVOutputFormat *container = job->output.format->oformat;
+    const int asked = options->video_codec && !strcmp(options->video_codec, "copy");
+    const AVCodec *encoder = options->video_codec && !asked ?
+                             avcodec_find_encoder_by_name(options->video_codec) : NULL;
+    int ret;
+
+    /* what the container cannot hold is written in the way that loses nothing */
+    if (encoder && !vvi_container_fits(container, encoder->id)) {
+        fprintf(stderr, "vvi: warning: %s cannot hold %s, the video is kept without loss "
+                "instead\n", container->name, encoder->name);
+        if (options->crf || options->preset || options->depth || !vvi_chain_is_empty(job->chain))
+            return encode_unchanged(job);
+        options->video_codec = NULL;
+    }
+    if (options->crf || options->preset || options->depth ||
+        (options->video_codec && !asked) || !vvi_chain_is_empty(job->chain)) {
+        if (!asked)
+            return 0;
+        fputs("vvi: -c:v copy leaves the pictures as they are, the other options change them\n",
+              stderr);
+        return AVERROR(EINVAL);
+    }
+    if (vvi_output_can_copy_video(&job->output)) {
+        vvi_input_keep_packets(&job->input);
+        ret = vvi_output_start_copy(&job->output);
+        if (ret < 0)
+            return report("cannot write", options->output, ret);
+        job->copies_video = 1;
+        return 0;
+    }
+    if (asked)
+        fprintf(stderr, "vvi: warning: %s cannot hold the video as it is, it is encoded again\n",
+                container->name);
+    return encode_unchanged(job);
+}
+
+/* The output may not be the input, and an existing one is only replaced on demand */
+static int check_output(const VviOptions *options)
+{
+    if (vvi_same_file(options->input, options->output)) {
+        fputs("vvi: the output is the input file\n", stderr);
+        return AVERROR(EINVAL);
+    }
+    if (!options->overwrite && vvi_file_exists(options->output)) {
+        fprintf(stderr, "vvi: %s exists, -y replaces it\n", options->output);
+        return AVERROR(EEXIST);
+    }
+    return 0;
+}
+
+/* Gives the output the name and the container of Matroska: "film.mp4" -> "film.mkv" */
+static int move_to_mkv(Job *job)
+{
+    const char *name = job->options.output, *end = name + strlen(name);
+
+    for (const char *p = end; p > name && p[-1] != '/' && p[-1] != '\\'; p--)
+        if (p[-1] == '.') {
+            end = p - 1;
+            break;
+        }
+    job->mkv = av_asprintf("%.*s.mkv", (int)(end - name), name);
+    if (!job->mkv)
+        return AVERROR(ENOMEM);
+    vvi_output_close(&job->output);
+    job->output = (VviOutput){ 0 };
+    job->options.output = job->mkv;
+    job->options.container = "matroska";
+    return check_output(&job->options);
+}
+
+/* Decides how each track is written */
+static int open_output(Job *job)
+{
+    int ret = vvi_output_open(&job->output, &job->input, &job->options);
+
+    if (ret < 0) {
+        if (ret != VVI_ERROR_USE_MKV && ret != AVERROR(EINVAL))
+            report("cannot prepare", job->options.output, ret);
+        return ret;
+    }
+    if ((ret = choose_video(job)) < 0 || job->copies_video ||
+        job->input.decoder->pix_fmt == AV_PIX_FMT_NONE)
+        return ret;
+    return choose_pixels(job, job->input.decoder->pix_fmt);
 }
 
 static int prepare(Job *job)
 {
-    int ret = vvi_input_open(&job->input, job->options->input);
+    int ret = vvi_input_open(&job->input, job->options.input);
 
     if (ret < 0)
-        return report("cannot open", job->options->input, ret);
-    ret = vvi_output_open(&job->output, &job->input, job->options);
-    if (ret < 0)
-        return report("cannot prepare", job->options->output, ret);
+        return report("cannot open", job->options.input, ret);
+    if (job->options.cadence && (ret = set_cadence(job)) < 0)
+        return ret;
 
     job->queue = vvi_fifo_new(QUEUE_PICTURES);
     job->packet = av_packet_alloc();
@@ -215,14 +427,24 @@ static int prepare(Job *job)
     job->chain = vvi_chain_new(write_picture, job);
     if (!job->queue || !job->packet || !job->frame || !job->chain)
         return report("cannot start", NULL, AVERROR(ENOMEM));
-    return 0;
+    ret = open_output(job);
+    /* it holds everything: this does not happen twice */
+    if (ret == VVI_ERROR_USE_MKV && (ret = move_to_mkv(job)) >= 0)
+        ret = open_output(job);
+    return ret;
 }
 
 static void summarize(const Job *job)
 {
-    fprintf(stderr, "%svvi: %" PRId64 " pictures written to %s with %s\n",
-            job->options->progress ? "\r" : "", job->output.encoder.pictures,
-            job->options->output, job->output.encoder.codec->codec->name);
+    const char *start = job->options.progress ? "\r" : "";
+
+    if (job->copies_video)
+        fprintf(stderr, "%svvi: %" PRId64 " pictures written to %s, copied\n", start,
+                job->output.copied, job->options.output);
+    else
+        fprintf(stderr, "%svvi: %" PRId64 " pictures written to %s with %s\n", start,
+                job->output.encoder.pictures, job->options.output,
+                job->output.encoder.codec->codec->name);
     if (job->input.damaged)
         fprintf(stderr, "vvi: warning: %" PRId64 " damaged packets skipped\n",
                 job->input.damaged);
@@ -243,19 +465,13 @@ static void release(Job *job)
 
 int vvi_transcode(const VviOptions *options)
 {
-    Job job = { .options = options };
+    Job job = { .options = *options, .source = AV_PIX_FMT_NONE };
     int ret;
 
     av_log_set_level(AV_LOG_ERROR);
 
-    if (vvi_same_file(options->input, options->output)) {
-        fputs("vvi: the output is the input file\n", stderr);
-        return AVERROR(EINVAL);
-    }
-    if (!options->overwrite && vvi_file_exists(options->output)) {
-        fprintf(stderr, "vvi: %s exists, -y replaces it\n", options->output);
-        return AVERROR(EEXIST);
-    }
+    if ((ret = check_output(options)) < 0)
+        return ret;
 
     ret = prepare(&job);
     if (ret >= 0)
@@ -265,6 +481,7 @@ int vvi_transcode(const VviOptions *options)
     release(&job);
     /* created stays set once the output is closed */
     if (ret < 0 && job.output.created)
-        vvi_remove_file(options->output);
+        vvi_remove_file(job.options.output);
+    av_free(job.mkv);
     return ret < 0 ? ret : 0;
 }

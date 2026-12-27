@@ -12,8 +12,8 @@
 
 #include "pack.h"
 
-/* Position of UNIT, see picture.h */
-#define UNIT_BITS(bits) ((bits) == 64 ? 48 : 30)
+/* Position of UNIT, see picture.h and, for 16 bits, pack.h */
+#define UNIT_BITS(bits) ((bits) == 64 ? 48 : (bits) == 32 ? 30 : 14)
 
 /* One component of a picture in the format of a file */
 typedef struct Component {
@@ -133,6 +133,15 @@ static void unpack_line(void *line, int bits, const uint8_t *from, const Compone
             UNPACK_LINE(int64_t, AV_RL8, mask, step);
         else
             UNPACK_LINE(int64_t, AV_RL16, mask, step);
+    } else if (bits == 16) {
+        if (component->bytes == 1 && step == 1)
+            UNPACK_LINE(int16_t, AV_RL8, mask, 1);
+        else if (component->bytes == 1)
+            UNPACK_LINE(int16_t, AV_RL8, mask, step);
+        else if (step == 2)
+            UNPACK_LINE(int16_t, AV_RL16, mask, 2);
+        else
+            UNPACK_LINE(int16_t, AV_RL16, mask, step);
     } else {
         /* the constant steps are the planar formats, which vectorize */
         if (component->bytes == 1 && step == 1)
@@ -186,14 +195,26 @@ static void write_sample(uint8_t *to, const Component *component, int value)
         AV_WL16(to, (uint16_t)((AV_RL16(to) & component->others) | value));
 }
 
+static int64_t sample_of(const void *line, int bits, int x)
+{
+    return bits == 64 ? ((const int64_t *)line)[x] :
+           bits == 32 ? ((const int32_t *)line)[x] : ((const int16_t *)line)[x];
+}
+
 static void pack_line(uint8_t *to, const Component *component, const void *line, int bits,
                       int width)
 {
     const int max = (1 << component->depth) - 1;
     const int shift = component->shift, step = component->step;
-    const int down = UNIT_BITS(bits) - component->depth;
+    /* 16-bit samples may have fewer bits than the output: these go through 32 */
+    const int up = bits == 16 && component->depth >= UNIT_BITS(16) ? 16 : 0;
+    const int down = UNIT_BITS(bits) + up - component->depth;
 
-    if (bits == 32 && !component->others && component->bytes == 1 && step == 1) {
+    if (bits == 16 && !up && !component->others && component->bytes == 1 && step == 1) {
+        PACK_LINE(int16_t, AV_WB8, 1);
+    } else if (bits == 16 && !up && !component->others && component->bytes == 2 && step == 2) {
+        PACK_LINE(int16_t, AV_WL16, 2);
+    } else if (bits == 32 && !component->others && component->bytes == 1 && step == 1) {
         PACK_LINE(int32_t, AV_WB8, 1);
     } else if (bits == 32 && !component->others && component->bytes == 2 && step == 2) {
         PACK_LINE(int32_t, AV_WL16, 2);
@@ -201,7 +222,7 @@ static void pack_line(uint8_t *to, const Component *component, const void *line,
         const int64_t half = (int64_t)1 << (down - 1), highest = (int64_t)max << down;
 
         for (int x = 0; x < width; x++) {
-            int64_t value = bits == 64 ? ((const int64_t *)line)[x] : ((const int32_t *)line)[x];
+            const int64_t value = sample_of(line, bits, x) * (1 << up);
 
             write_sample(to + x * (ptrdiff_t)step, component, ROUND(value));
         }
@@ -216,21 +237,71 @@ typedef struct Curve {
     VviRolloff low, high;
 } Curve;
 
+/* Samples brought back together */
+#define BLOCK 256
+
+/* One end of the curve, as vvi_rolloff_apply() does it for one value. Every part is worked
+   out for every value, so that vector instructions do several at once. A float has more than
+   the 16 bits of the deepest output. */
+static void roll_block(float *values, int count, const VviRolloff *rolloff, float sign)
+{
+    const float knee = (float)rolloff->knee, white = (float)rolloff->white;
+    const float end = (float)rolloff->end, bend = (float)rolloff->bend;
+    const float slope = (float)rolloff->slope, at_white = (float)rolloff->at_white;
+    const float at_end = (float)rolloff->at_end, left = FFMAX(end - at_end, 0);
+
+    if (rolloff->knee == INFINITY)
+        return;
+    for (int x = 0; x < count; x++) {
+        const float value = sign * values[x];
+        const float over = value - knee, beyond = FFMAX(slope * (value - end), 0);
+        const float bent = value - bend * over * over;
+        const float straight = at_white + slope * (value - white);
+        const float flat = at_end + left * beyond / (left + beyond + 1e-9f);
+        const float upper = value <= end ? straight : flat;
+        const float lower = value <= knee ? value : bent;
+
+        values[x] = sign * (value <= white ? lower : upper);
+    }
+}
+
 static void pack_line_curved(uint8_t *to, const Component *component, const void *line, int bits,
                              int width, const Curve *curve)
 {
-    const int max = (1 << component->depth) - 1;
+    const float max = (float)((1 << component->depth) - 1);
+    const float scale = (float)curve->scale, offset = (float)curve->offset + 0.5f;
+    const int planar = !component->others && !component->shift &&
+                       component->step == component->bytes;
+    float values[BLOCK];
+    int codes[BLOCK];
 
-    for (int x = 0; x < width; x++) {
-        double value = bits == 64 ? (double)((const int64_t *)line)[x] : ((const int32_t *)line)[x];
+    for (int start = 0; start < width; start += BLOCK) {
+        const int count = FFMIN(BLOCK, width - start);
+        uint8_t *place = to + start * (ptrdiff_t)component->step;
 
-        if (value > curve->high.knee)
-            value = vvi_rolloff_apply(&curve->high, value);
-        else if (-value > curve->low.knee)
-            value = -vvi_rolloff_apply(&curve->low, -value);
-        value = value * curve->scale + curve->offset + 0.5;
-        write_sample(to + x * (ptrdiff_t)component->step, component,
-                     value <= 0 ? 0 : value >= max ? max : (int)value);
+        if (bits == 16)
+            for (int x = 0; x < count; x++)
+                values[x] = ((const int16_t *)line)[start + x];
+        else if (bits == 32)
+            for (int x = 0; x < count; x++)
+                values[x] = (float)((const int32_t *)line)[start + x];
+        else
+            for (int x = 0; x < count; x++)
+                values[x] = (float)((const int64_t *)line)[start + x];
+        roll_block(values, count, &curve->high, 1);
+        roll_block(values, count, &curve->low, -1);
+        for (int x = 0; x < count; x++)
+            codes[x] = (int)av_clipf(values[x] * scale + offset, 0, max);
+
+        if (planar && component->bytes == 1)
+            for (int x = 0; x < count; x++)
+                place[x] = (uint8_t)codes[x];
+        else if (planar)
+            for (int x = 0; x < count; x++)
+                AV_WL16(place + 2 * x, (uint16_t)codes[x]);
+        else
+            for (int x = 0; x < count; x++)
+                write_sample(place + x * (ptrdiff_t)component->step, component, codes[x]);
     }
 }
 
@@ -400,4 +471,55 @@ int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFor
         }
     }
     return 0;
+}
+
+void vvi_unpack_line(const AVFrame *frame, int component, int y, void *line, int bits, int width)
+{
+    const Component from = component_of(frame, component);
+
+    unpack_line(line, bits, from.data + y * from.stride, &from, width);
+}
+
+void vvi_pack_line(const void *line, int bits, const VviFormat *format, enum AVPixelFormat source,
+                   AVFrame *frame, int component, int y, int width)
+{
+    const int components = av_pix_fmt_desc_get(frame->format)->nb_components;
+    const int alpha = component == 3 || (component == 1 && components == 2);
+    const int chroma = !is_rgb(format) && !alpha && component > 0;
+    const Component to = component_of(frame, component);
+    const int depth = to.depth, source_depth = depth_of(source, component);
+
+    if ((full_range(format) || alpha) && depth != source_depth) {
+        const double codes = codes_per_unit(1, source_depth, depth);
+        const Curve curve = {
+            .scale = codes / (double)(INT64_C(1) << UNIT_BITS(bits)),
+            .offset = chroma ? (1 << (depth - 1)) - codes / 2 : 0,
+            .low.knee = INFINITY, .high.knee = INFINITY,
+        };
+
+        pack_line_curved(to.data + y * to.stride, &to, line, bits, width, &curve);
+    } else {
+        pack_line(to.data + y * to.stride, &to, line, bits, width);
+    }
+}
+
+int vvi_share_component(AVFrame *to, const AVFrame *from, int index)
+{
+    const Component a = component_of(from, index), b = component_of(to, index);
+    const int from_plane = av_pix_fmt_desc_get(from->format)->comp[index].plane;
+    const int to_plane = av_pix_fmt_desc_get(to->format)->comp[index].plane;
+    const AVBufferRef *buffer = av_frame_get_plane_buffer(from, from_plane);
+    int free = 0;
+
+    /* alone in its plane, on both sides, and written in the same way */
+    if (!buffer || a.others || b.others || a.step != a.bytes || b.step != b.bytes ||
+        a.step != b.step || a.shift != b.shift || a.depth != b.depth)
+        return 0;
+    while (free < AV_NUM_DATA_POINTERS && to->buf[free])
+        free++;
+    if (free == AV_NUM_DATA_POINTERS || !(to->buf[free] = av_buffer_ref(buffer)))
+        return 0;
+    to->data[to_plane] = from->data[from_plane];
+    to->linesize[to_plane] = from->linesize[from_plane];
+    return 1;
 }

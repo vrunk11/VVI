@@ -19,6 +19,8 @@
         "avformat",
         "dav1d",
         "gpl",
+        "swresample",
+        "swscale",
         "x264",
         "x265"
       ]

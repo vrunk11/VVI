@@ -29,13 +29,19 @@ typedef struct VviStepType {
        sets out->overflow, one that brings them all back clears it: when it is
        set at the end, the output gets one more bit when it can, and the ends
        of its range are rolled off around the pictures that go beyond them,
-       instead of clipped. Optional. */
-    int (*open)(void *state, const void *settings, const VviFormat *in, VviFormat *out);
+       instead of clipped.
+       `target` is the format wanted in the end, `in` itself when nobody wants one. For
+       each of vvi_differences() between them, the step is free to do the conversion,
+       which it announces in `out`, or to pass the pictures on as they are. Optional. */
+    int (*open)(void *state, const void *settings, const VviFormat *in,
+                const VviFormat *target, VviFormat *out);
 
     /* Handles one picture of format `in`, which is now the step's: to modify,
        keep, send or free. Calls vvi_next() for each picture of format `out`
        that is ready: none, one or several. A picture sent late keeps its own
-       timestamp. The chain writes the colorimetry of `out` on what it sends. */
+       timestamp, and each one starts after the one before, or the program stops.
+       A step that changes the rate announces it in out->frame_rate, and sets or
+       clears out->variable_rate. The chain writes the colorimetry of `out` on what it sends. */
     int (*process)(void *state, VviPicture *picture, VviNext *next);
 
     /* The input is over: sends the pictures still held. Optional. */
@@ -58,13 +64,45 @@ void vvi_chain_free(VviChain *chain);
 /* Adds a step at the end. settings is read when the chain opens and must
    still exist then. */
 int vvi_chain_add(VviChain *chain, const VviStepType *type, const void *settings);
+/* No step: the pictures come out as they went in */
+int vvi_chain_is_empty(const VviChain *chain);
+
+/* The format wanted at the end: pixels, colorimetry, and rate or 0/1 for the one that comes
+   out. The steps see it when they open. It may be given again once the chain is open, before
+   the first picture, with another depth. What no step converted goes to the first of the
+   converters below that suits, then to the default conversion of vvi, which changes the
+   subsampling of chroma, and what is left to FFmpeg, which does not change rates. */
+int vvi_chain_set_target(VviChain *chain, const VviFormat *target);
+
+/* A step that only runs when it is needed, after the others */
+typedef struct VviConverter {
+    const VviStepType *type;
+    const void *settings;       /* read when the chain opens */
+    /* Is this a case for it? `missing` is vvi_differences(from, target). */
+    int (*suits)(const VviFormat *from, const VviFormat *target, unsigned missing);
+} VviConverter;
+
+/* The first added is the first asked. The converter must exist until the chain opens. */
+int vvi_chain_add_converter(VviChain *chain, const VviConverter *converter);
+
+/* The default conversion between subsamplings of chroma: a sinc cut by a Kaiser window, across,
+   down, or both, which makes it a filter in two dimensions */
+typedef struct VviChromaSettings {
+    int lobes;      /* zeros of the sinc on each side: more is sharper, and rings further */
+    double beta;    /* shape of the window: more rings less, and is softer */
+} VviChromaSettings;
+
+/* Before the chain opens. NULL: the usual ones. */
+void vvi_chain_set_chroma(VviChain *chain, const VviChromaSettings *settings);
 
 /* Opens every step, in order, for pictures of this format, with samples of
    `bits` between them: 32, 64, or 0 for the default, 32 */
 int vvi_chain_open(VviChain *chain, const VviFormat *input, int bits);
-/* Format of the pictures that leave the chain, once it is open: with the
+/* Format of the pictures that leave the chain, once it is open: the target, or else with the
    fewest bits that lose nothing, those of the source unless a step overflows */
 const VviFormat *vvi_chain_format(const VviChain *chain);
+/* The pixels it would give without a target, to choose the depth of the target */
+enum AVPixelFormat vvi_chain_pixels(const VviChain *chain);
 
 /* Gives them the depth another part of the program needs. What goes beyond black
    and white is brought back all the same; without more bits than the source,

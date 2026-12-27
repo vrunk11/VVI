@@ -47,6 +47,15 @@ VviPicture *vvi_picture_new(const VviFormat *format, const AVFrame *from);
 VviPicture *vvi_picture_copy(const VviPicture *picture);
 void vvi_picture_free(VviPicture *picture);
 
+/* The time of a picture, info->pts and info->duration, is in VVI_TIME_BASE. A
+   step that adds or removes pictures uses these; the others have nothing to do. */
+
+/* Gives the picture one of `parts` equal parts of its time, from 0 on: a step that
+   makes two pictures of one gives part 0 to the first and part 1 to the other */
+void vvi_picture_part(VviPicture *picture, int part, int parts);
+/* Makes it last until the end of another, which it replaces */
+void vvi_picture_extend(VviPicture *picture, const VviPicture *replaced);
+
 /* A line of samples; the first for 32-bit pictures, the second for 64-bit */
 static inline int32_t *vvi_line32(const VviPicture *picture, int plane, int y)
 {

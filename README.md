@@ -10,6 +10,11 @@ no picture processing yet.
 
 The output keeps what the source is: size, 8 to 16 bits, 4:2:0, 4:2:2, 4:4:4 or RGB,
 colorimetry, HDR10 and HLG. The encoder is like the source when there is one, or better.
+When none keeps the layout of the colours, the closest better one is used: 4:1:1 and 4:2:0 become
+4:2:2. An encoder chosen with `-c:v` keeps its place in the same way. When it only has something
+worse, 4:2:0 for 4:2:2 for example, vvi asks whether to convert or stop; `-fallback convert`
+accepts beforehand. When no step of vvi converts, the end of the chain does: the subsampling of
+chroma by a Kaiser-windowed sinc, across and down, and the rest by FFmpeg.
 HDR10+ and Dolby Vision metadata is not written yet.
 
 Processing works on 32-bit integers (64 with `-precision 64`): samples are shifted up on the way
@@ -28,7 +33,29 @@ pictures per second in 4:2:0.
 ```
 vvi film.vob                 # writes film.vvi.mkv
 vvi film.vob out.mkv -crf 16
+vvi film.vob -f mp4          # writes film.vvi.mp4
+vvi film.vob -cadence decimal # 24 pictures per second become 23.976
 ```
+
+Rates may vary on the way: every picture keeps its own time. Usual rates come in two variants,
+whole (24, 60, 120) and decimal (23.976, 59.94, 119.88), and a screen shows without a
+jump those of its own. `-cadence integer` or `-cadence decimal` moves the film to the one you want:
+no picture is added or removed, and sound, subtitles and chapters move with them.
+
+What nothing changes is kept: the tracks of the source are copied, and `-cadence` only moves their
+times. A track that the container cannot take, or cannot move, is encoded without loss: in its own
+codec if that is lossless, else in FFV1 or FLAC, else in another lossless one that fits. A codec
+that you ask for and the container cannot hold is replaced in the same way, with a warning. Only
+when nothing keeps the whole track, Atmos and DTS:X objects included, vvi asks what to do with it:
+stop, keep the original, not processed, keep the unprocessed audio in your container where players
+may not read it, encode what can be kept, or encode at the highest rate. If the container cannot
+hold the original that you keep, it then asks whether to switch to mkv, which can.
+`-fallback` gives the answer beforehand; without it, vvi stops when it runs in a script. A combination
+that none of this foresees ends with an error, and no file.
+`-crf`, `-preset`, `-depth`, `-c:v` and `-c:a` ask for an encoding.
+
+Compressed sound that was moved has one millisecond per second to make up for: VLC and ffplay do it,
+Firefox clicks or drifts, and `-c:a flac` is for it and for any other player that stumbles.
 
 ## Build
 

@@ -6,27 +6,33 @@
  */
 #include <math.h>
 
+#include <libavutil/common.h>
 #include <libavutil/error.h>
 #include <libavutil/pixfmt.h>
 
 #include "vvi/chain.h"
 #include "check.h"
 
+#define FIELD (VVI_TICKS / 50)
+
 static int closed;
 
-static int fill(AVFrame *picture, int width, int64_t pts)
+/* A picture that lasts two fields, from this one on */
+static int fill(AVFrame *picture, int width, int64_t field)
 {
     picture->format = AV_PIX_FMT_GRAY8;
     picture->width = width;
     picture->height = 16;
-    picture->pts = pts;
-    picture->duration = 2;
+    picture->pts = field * FIELD;
+    picture->duration = 2 * FIELD;
     return av_frame_get_buffer(picture, 0);
 }
 
 /* Changes the size: new pictures, same timestamps */
-static int widen_open(void *state, const void *settings, const VviFormat *in, VviFormat *out)
+static int widen_open(void *state, const void *settings, const VviFormat *in,
+                      const VviFormat *target, VviFormat *out)
 {
+    (void)target;
     out->width = in->width * *(const int *)settings;
     *(VviFormat *)state = *out;
     return 0;
@@ -51,8 +57,10 @@ static const VviStepType widen = {
 };
 
 /* Doubles the rate, as a deinterlacer does */
-static int twice_open(void *state, const void *settings, const VviFormat *in, VviFormat *out)
+static int twice_open(void *state, const void *settings, const VviFormat *in,
+                      const VviFormat *target, VviFormat *out)
 {
+    (void)target;
     (void)state;
     (void)settings;
     out->frame_rate.num = in->frame_rate.num * 2;
@@ -69,7 +77,8 @@ static int twice_process(void *state, VviPicture *picture, VviNext *next)
         vvi_picture_free(picture);
         return AVERROR(ENOMEM);
     }
-    second->info->pts++;
+    vvi_picture_part(picture, 0, 2);
+    vvi_picture_part(second, 1, 2);
     ret = vvi_next(next, picture);
     if (ret < 0) {
         vvi_picture_free(second);
@@ -110,8 +119,10 @@ static const VviStepType late = {
 };
 
 /* Goes as far beyond white as it is told for each picture, in values of 255 */
-static int flash_open(void *state, const void *settings, const VviFormat *in, VviFormat *out)
+static int flash_open(void *state, const void *settings, const VviFormat *in,
+                      const VviFormat *target, VviFormat *out)
 {
+    (void)target;
     (void)in;
     *(const int **)state = settings;
     out->overflow = 1;
@@ -120,7 +131,7 @@ static int flash_open(void *state, const void *settings, const VviFormat *in, Vv
 
 static int flash_process(void *state, VviPicture *picture, VviNext *next)
 {
-    const int beyond = (*(const int **)state)[picture->info->pts / 2];
+    const int beyond = (*(const int **)state)[picture->info->pts / (2 * FIELD)];
 
     for (int y = 0; y < 16; y++)
         for (int x = 0; x < 16; x++)
@@ -145,12 +156,59 @@ static int see_white(void *context, const VviFormat *format, AVFrame *picture)
     Whites *seen = context;
     const uint16_t *line = (const uint16_t *)(picture->data[0] + picture->linesize[0]);
 
-    if (format->pixels != AV_PIX_FMT_GRAY9 || picture->pts != 2 * seen->pictures)
+    if (format->pixels != AV_PIX_FMT_GRAY9 || picture->pts != 2 * seen->pictures * FIELD)
         seen->ordered = 0;
     seen->white[seen->pictures] = line[0];
     seen->black[seen->pictures++] = line[15];
     return 0;
 }
+
+/* Keeps one picture out of two, which lasts for both: the rate is no longer known */
+static int merge_open(void *state, const void *settings, const VviFormat *in,
+                      const VviFormat *target, VviFormat *out)
+{
+    (void)target;
+    (void)state;
+    (void)settings;
+    (void)in;
+    out->variable_rate = 1;
+    return 0;
+}
+
+static int merge_process(void *state, VviPicture *picture, VviNext *next)
+{
+    VviPicture **held = state;
+    VviPicture *kept = *held;
+
+    if (!kept) {
+        *held = picture;
+        return 0;
+    }
+    vvi_picture_extend(kept, picture);
+    vvi_picture_free(picture);
+    *held = NULL;
+    return vvi_next(next, kept);
+}
+
+static const VviStepType merge = {
+    "merge", sizeof(VviPicture *), merge_open, merge_process, late_finish, late_close
+};
+
+/* Sends every picture twice at the same time */
+static int stutter_process(void *state, VviPicture *picture, VviNext *next)
+{
+    VviPicture *copy = vvi_picture_copy(picture);
+    int ret = vvi_next(next, picture);
+
+    (void)state;
+    if (ret < 0 || !copy) {
+        vvi_picture_free(copy);
+        return ret < 0 ? ret : AVERROR(ENOMEM);
+    }
+    return vvi_next(next, copy);
+}
+
+static const VviStepType stutter = { "stutter", 0, NULL, stutter_process, NULL, NULL };
 
 /* Announces nothing but sends another size */
 static int liar_process(void *state, VviPicture *picture, VviNext *next)
@@ -163,8 +221,10 @@ static int liar_process(void *state, VviPicture *picture, VviNext *next)
 static const VviStepType liar = { "liar", 0, NULL, liar_process, NULL, NULL };
 
 /* HDR in, SDR out: announces it, and forgets to describe its pictures */
-static int dim_open(void *state, const void *settings, const VviFormat *in, VviFormat *out)
+static int dim_open(void *state, const void *settings, const VviFormat *in,
+                      const VviFormat *target, VviFormat *out)
 {
+    (void)target;
     (void)state;
     (void)settings;
     if (in->color.transfer != AVCOL_TRC_SMPTE2084)
@@ -187,7 +247,9 @@ static const VviStepType dim = { "dim", 0, dim_open, dim_process, NULL, NULL };
 
 typedef struct Seen {
     int pictures;
-    int ordered;
+    int ordered;        /* one picture for each field */
+    int64_t end;        /* where the last picture ends */
+    int touching;       /* each picture starts where the last one ends */
     VviFormat format;
     VviColor color;     /* written on the last picture */
 } Seen;
@@ -196,18 +258,21 @@ static int see(void *context, const VviFormat *format, AVFrame *picture)
 {
     Seen *seen = context;
 
-    if (picture->pts != seen->pictures)
+    if (picture->pts != (int64_t)seen->pictures * FIELD)
         seen->ordered = 0;
+    if (picture->pts != seen->end)
+        seen->touching = 0;
+    seen->end = picture->pts + picture->duration;
     seen->pictures++;
     seen->format = *format;
     seen->color = vvi_color_of(picture);
     return 0;
 }
 
-static int push(VviChain *chain, int64_t pts)
+static int push(VviChain *chain, int64_t field)
 {
     AVFrame *picture = av_frame_alloc();
-    int ret = picture ? fill(picture, 16, pts) : AVERROR(ENOMEM);
+    int ret = picture ? fill(picture, 16, field) : AVERROR(ENOMEM);
 
     if (ret >= 0 && !av_frame_new_side_data(picture, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
                                             sizeof(AVContentLightMetadata)))
@@ -218,11 +283,129 @@ static int push(VviChain *chain, int64_t pts)
     return ret;
 }
 
+/* Makes 4:4:4 of 4:2:2 when it is told to: each chroma sample twice */
+static int open_up(void *state, const void *settings, const VviFormat *in,
+                   const VviFormat *target, VviFormat *out)
+{
+    (void)settings;
+    if (vvi_differences(in, target) & VVI_LAYOUT)
+        out->pixels = target->pixels;
+    *(VviFormat *)state = *out;
+    return 0;
+}
+
+static int open_up_process(void *state, VviPicture *picture, VviNext *next)
+{
+    VviPicture *wide = vvi_picture_new(state, picture->info);
+
+    for (int i = 0; wide && i < 3; i++)
+        for (int y = 0; y < wide->planes[i].height; y++)
+            for (int x = 0; x < wide->planes[i].width; x++)
+                vvi_line32(wide, i, y)[x] =
+                    vvi_line32(picture, i, y)[x * picture->planes[i].width /
+                                              wide->planes[i].width];
+    vvi_picture_free(picture);
+    return wide ? vvi_next(next, wide) : AVERROR(ENOMEM);
+}
+
+static const VviStepType opener = {
+    "opener", sizeof(VviFormat), open_up, open_up_process, NULL, count_close
+};
+
+static int suits(const VviFormat *from, const VviFormat *target, unsigned missing)
+{
+    return missing == VVI_LAYOUT && from->pixels == AV_PIX_FMT_YUV422P &&
+           target->pixels == AV_PIX_FMT_YUV444P;
+}
+
+static int see_chroma(void *context, const VviFormat *format, AVFrame *picture)
+{
+    int *seen = context;
+
+    if (picture->format != (int)format->pixels)
+        return AVERROR_BUG;
+    seen[0] = picture->format;
+    for (int x = 0; x < 3; x++)
+        seen[1 + x] = picture->data[1][x];
+    return 0;
+}
+
+/* Sends a 4:2:2 picture whose chroma goes up by 40 from a sample to the next through a
+   chain that wants other pixels. seen: the pixels, and the first samples of chroma. */
+static int run_target(const VviStepType *step, const VviConverter *converter,
+                      enum AVPixelFormat pixels, AVRational rate, int *seen)
+{
+    const VviFormat format = {
+        .width = 16, .height = 16, .pixels = AV_PIX_FMT_YUV422P, .frame_rate = { 25, 1 },
+        .color = { .range = AVCOL_RANGE_MPEG, .matrix = AVCOL_SPC_BT709 },
+    };
+    VviFormat target = format;
+    VviChain *chain = vvi_chain_new(see_chroma, seen);
+    AVFrame *picture = av_frame_alloc();
+    int ret;
+
+    target.pixels = pixels;
+    target.frame_rate = rate;
+    picture->format = format.pixels;
+    picture->width = picture->height = 16;
+    picture->pts = 0;
+    ret = av_frame_get_buffer(picture, 0);
+    for (int i = 0; i < 3; i++)
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < (i ? 8 : 16); x++)
+                picture->data[i][y * picture->linesize[i] + x] = i ? FFMIN(40 * x, 240) : 100;
+    vvi_color_apply(&format.color, picture);
+    if (ret >= 0 && step)
+        ret = vvi_chain_add(chain, step, NULL);
+    if (ret >= 0 && converter)
+        ret = vvi_chain_add_converter(chain, converter);
+    if (ret >= 0)
+        ret = vvi_chain_set_target(chain, &target);
+    if (ret >= 0)
+        ret = vvi_chain_open(chain, &format, 0);
+    if (ret >= 0)
+        ret = vvi_chain_push(chain, picture);
+    if (ret >= 0)
+        ret = vvi_chain_finish(chain);
+    av_frame_free(&picture);
+    vvi_chain_free(chain);
+    return ret;
+}
+
+/* A step converts, else a converter that suits, else the end of the chain */
+static int check_target(void)
+{
+    const AVRational any = { 0, 1 }, film = { 24, 1 };
+    const VviConverter converter = { &opener, NULL, suits };
+    int seen[4];
+
+    closed = 0;
+    CHECK(run_target(&opener, &converter, AV_PIX_FMT_YUV444P, any, seen) == 0);
+    CHECK(seen[0] == AV_PIX_FMT_YUV444P && seen[2] == 0 && seen[3] == 40 && closed == 1);
+    CHECK(run_target(&late, &converter, AV_PIX_FMT_YUV444P, any, seen) == 0);
+    CHECK(run_target(NULL, &converter, AV_PIX_FMT_YUV444P, any, seen) == 0);
+    CHECK(seen[0] == AV_PIX_FMT_YUV444P && seen[2] == 0 && seen[3] == 40 && closed == 4);
+/* the default conversion blends the samples it adds */
+    CHECK(run_target(NULL, NULL, AV_PIX_FMT_YUV444P, any, seen) == 0);
+    CHECK(seen[0] == AV_PIX_FMT_YUV444P && seen[2] > 5 && seen[2] < 35);
+    /* not a case for the converter */
+    CHECK(run_target(NULL, &converter, AV_PIX_FMT_YUV420P, any, seen) == 0);
+    CHECK(seen[0] == AV_PIX_FMT_YUV420P && closed == 4);
+    /* nothing to do, then more bits, which the chain gives by itself */
+    CHECK(run_target(NULL, &converter, AV_PIX_FMT_YUV422P, any, seen) == 0);
+    CHECK(seen[0] == AV_PIX_FMT_YUV422P && seen[2] == 40 && closed == 4);
+    CHECK(run_target(NULL, NULL, AV_PIX_FMT_YUV422P10, any, seen) == 0);
+    CHECK(seen[0] == AV_PIX_FMT_YUV422P10);
+    /* nobody makes another rate */
+    CHECK(run_target(NULL, NULL, AV_PIX_FMT_YUV422P, film, seen) < 0);
+    return 0;
+}
+
 int main(void)
 {
     const VviFormat format = {
         .width = 16, .height = 16, .pixels = AV_PIX_FMT_GRAY8,
-        .time_base = { 1, 50 }, .frame_rate = { 25, 1 },
+        .frame_rate = { 25, 1 },
         .color = { .range = AVCOL_RANGE_MPEG, .primaries = AVCOL_PRI_BT2020,
                    .transfer = AVCOL_TRC_SMPTE2084, .matrix = AVCOL_SPC_BT2020_NCL,
                    .has_light = 1, .light = { .MaxCLL = 1000 } },
@@ -323,11 +506,34 @@ int main(void)
         }
     }
 
+    /* halves of a picture and pictures that last longer leave no hole */
+    seen = (Seen){ .touching = 1 };
+    CHECK(chain = vvi_chain_new(see, &seen));
+    CHECK(vvi_chain_add(chain, &twice, NULL) == 0);
+    CHECK(vvi_chain_add(chain, &twice, NULL) == 0);
+    CHECK(vvi_chain_add(chain, &merge, NULL) == 0);
+    CHECK(vvi_chain_open(chain, &format, 0) == 0);
+    CHECK(vvi_chain_format(chain)->frame_rate.num == 100 &&
+          vvi_chain_format(chain)->variable_rate);
+    for (int i = 0; i < 5; i++)
+        CHECK(push(chain, 2 * i) == 0);
+    CHECK(vvi_chain_finish(chain) == 0);
+    CHECK(seen.pictures == 10 && seen.touching && seen.end == 10 * FIELD);
+    vvi_chain_free(chain);
+
+    /* two pictures at the same time: the step is named and stopped */
+    CHECK(chain = vvi_chain_new(see, &seen));
+    CHECK(vvi_chain_add(chain, &stutter, NULL) == 0);
+    CHECK(vvi_chain_open(chain, &format, 0) == 0);
+    CHECK(push(chain, 0) == AVERROR_BUG);
+    vvi_chain_free(chain);
+
     /* a step that does not send what it announced is stopped */
     CHECK(chain = vvi_chain_new(see, &seen));
     CHECK(vvi_chain_add(chain, &liar, NULL) == 0);
     CHECK(vvi_chain_open(chain, &format, 0) == 0);
     CHECK(push(chain, 0) == AVERROR_BUG);
     vvi_chain_free(chain);
+    CHECK(check_target() == 0);
     return 0;
 }

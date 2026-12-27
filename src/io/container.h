@@ -1,0 +1,23 @@
+/*
+ * container.h - the kind of file the output is
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2026 vrunk11
+ */
+#ifndef VVI_CONTAINER_H
+#define VVI_CONTAINER_H
+
+#include <libavformat/avformat.h>
+
+#include "vvi/transcode.h"
+
+/* The one asked for, or else the one the name of the output says, or else
+   Matroska, whatever the source. NULL when the one asked for does not exist. */
+const AVOutputFormat *vvi_container(const VviOptions *options);
+
+/* Is nothing ever lost in this codec? Those with a lossless mode only do not count. */
+int vvi_codec_is_lossless(enum AVCodecID codec);
+/* Does it hold this codec, so that it can be read back? */
+int vvi_container_fits(const AVOutputFormat *container, enum AVCodecID codec);
+
+#endif

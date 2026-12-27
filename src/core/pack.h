@@ -34,4 +34,14 @@ int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFor
 VviStrength vvi_strength_needed(const VviPicture *picture, const VviFormat *format,
                                 enum AVPixelFormat source);
 
+/* One line of one component, without any rolloff: what is out of range is clipped. Here samples
+   may also be of 16 bits, whose UNIT is 1 << 14: 4 bits more than a source of 10, and room for
+   as much again beyond white. `source` is as for vvi_pack(). */
+void vvi_unpack_line(const AVFrame *frame, int component, int y, void *line, int bits, int width);
+void vvi_pack_line(const void *line, int bits, const VviFormat *format, enum AVPixelFormat source,
+                   AVFrame *frame, int component, int y, int width);
+/* Makes a component of a new picture the one of another, without a copy. Returns 0 when they
+   are not written in the same way, and nothing is done. */
+int vvi_share_component(AVFrame *to, const AVFrame *from, int component);
+
 #endif

@@ -40,7 +40,8 @@ advertisements and commercial references.
 **VVI** is a video restoration and scaling tool built on the FFmpeg libraries: its own program,
 not a fork of FFmpeg.
 
-- **Type:** C11, libavformat / libavcodec / libavutil
+- **Type:** C11, libavformat / libavcodec / libswresample / libswscale / libavutil (all FFmpeg,
+  LGPL or GPL)
 - **Build system:** CMake 3.22+, Ninja
 - **Reproducible environment:** Nix flake (`flake.nix`), used by the Linux CI gate
 - **Packages:** Nix, Linux tarball, macOS tarball, Windows ZIP (built by CI)
@@ -64,7 +65,11 @@ commit them, never quote them in committed files.
 - An image carries its information from end to end: timestamp and duration, colorimetry,
   interlacing, block grid.
 - Colours are never converted behind the user's back: the chain, every step and the encoder keep
-  the layout, depth and colorimetry of the source. What cannot be kept stops with a clear message.
+  the layout, depth and colorimetry of the source. An encoder that does not take them gets a better
+  layout, never a worse one unless the user accepts it.
+- The chain knows the format of the source and the one wanted. Every step may convert between them
+  or pass the pictures on; what is left goes to the first of our converters whose conditions are
+  met, else to our default conversion at the end of the chain (chroma subsampling), else to FFmpeg.
 - Between the steps, samples are 32-bit integers (64 on request), shifted up at the start and
   rounded once at the end. White leaves room above it; see `include/vvi/picture.h`.
 - The output conversion takes the fewest bits that lose nothing, or the depth it is given. It knows

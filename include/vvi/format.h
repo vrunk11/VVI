@@ -26,6 +26,13 @@ typedef struct VviColor {
     AVContentLightMetadata light;
 } VviColor;
 
+/* The unit of every time in the chain, 1/720000 of a second. A picture lasts a whole
+   number of them at 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 90, 100, 119.88,
+   120, 144 and 240 per second, and so do milliseconds and the 1/90000 of DVD and
+   transport streams: rates mix without rounding, and halves stay exact. */
+#define VVI_TICKS 720000
+#define VVI_TIME_BASE ((AVRational){ 1, VVI_TICKS })
+
 /* What belongs to a single picture (timestamp, duration, interlacing flags)
    travels in its AVFrame. */
 typedef struct VviFormat {
@@ -35,8 +42,10 @@ typedef struct VviFormat {
     enum AVPixelFormat pixels;
     int bits;                  /* size of the samples inside the chain, 32 or 64 */
     int overflow;              /* samples may be darker than black or brighter than white */
-    AVRational time_base;      /* unit of the timestamps and durations */
-    AVRational frame_rate;     /* 0/1 when unknown */
+    AVRational frame_rate;     /* what is said of the pictures, for the encoder and for
+                                  screens; only their timestamps place them. 0/1:
+                                  unknown */
+    int variable_rate;         /* the pictures do not all follow each other at it */
     AVRational sample_aspect;  /* shape of a pixel, 0/1 when unknown */
     enum AVFieldOrder field_order;
     VviColor color;
@@ -45,6 +54,20 @@ typedef struct VviFormat {
 VviColor vvi_color_of(const AVFrame *picture);
 /* Writes the colorimetry on a picture, whose pixels do not change */
 void vvi_color_apply(const VviColor *color, AVFrame *picture);
+/* What a format still has to become another one */
+enum {
+    VVI_LAYOUT = 1,     /* components and their subsampling, alpha, place of chroma */
+    VVI_MATRIX = 2,     /* YUV or RGB, coefficients, range */
+    VVI_LIGHT = 4,      /* primaries and transfer: HDR or SDR */
+    VVI_RATE = 8,
+};
+/* Which of these are different, as bits. The depth is not one: inside the chain samples have
+   none. A target without a rate, 0/1, wants no change of it. */
+unsigned vvi_differences(const VviFormat *format, const VviFormat *target);
+
+/* The matrix pictures of this size and these primaries usually have */
+enum AVColorSpace vvi_usual_matrix(const VviFormat *format);
+
 /* Same meaning of the numbers? The HDR10 metadata is not compared. */
 int vvi_color_equal(const VviColor *a, const VviColor *b);
 

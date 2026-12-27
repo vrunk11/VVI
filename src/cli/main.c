@@ -28,7 +28,15 @@ static void usage(FILE *out)
     fputs("usage: vvi [options] input [output]\n"
           "  -i FILE        input\n"
           "  -o FILE        output (default: the input's name with .vvi.mkv)\n"
-          "  -c:v NAME      video encoder (default: like the source, or better)\n"
+          "  -f FORMAT      container of the output: mkv, mp4, mov, ts... (default: as the\n"
+          "                 name given to the output says, or else mkv)\n"
+          "  -c:v NAME      video encoder, or copy (default: copy when nothing changes the\n"
+          "                 pictures, or ffv1, lossless, where the container cannot take it;\n"
+          "                 with -crf, -preset or -depth, one like the source, or better)\n"
+          "  -c:a NAME      audio: copy, or flac, alac, ac3, aac to encode it again (default:\n"
+          "                 copy, or flac where the container cannot take it; also for\n"
+          "                 -cadence: only the times of the packets change, ask for\n"
+          "                 flac if a player such as Firefox stumbles on that)\n"
           "  -crf VALUE     quality, lower is better (default: 18 with libx264/libx265)\n"
           "  -preset NAME   encoder speed preset\n"
           "  -depth BITS    bits per sample of the output, 8 to 16 (default: like the source,\n"
@@ -38,6 +46,17 @@ static void usage(FILE *out)
           "                 length of the smooth change around pictures that go beyond\n"
           "                 black or white, 1 to 60 (default: by picture size, 10 up\n"
           "                 to 1080p, 8 in 4K, 6 in 8K); half of it is held in memory\n"
+          "  -cadence VARIANT\n"
+          "                 integer (23.976 becomes 24, 59.94 becomes 60) or decimal (24\n"
+          "                 becomes 23.976, 60 becomes 59.94), to suit the screen; every\n"
+          "                 picture is kept, and sound, subtitles and chapters move with them\n"
+          "                 (default: as the source)\n"
+          "  -fallback WHAT for a track that cannot be kept whole in this container: stop,\n"
+          "                 original (not processed), mkv (the same, in that container if this\n"
+          "                 one cannot hold it), force (the sound here anyway, it may be\n"
+          "                 broken), lossless (only Atmos or DTS:X objects are lost) or\n"
+          "                 lossy (at the highest rate); convert is for an encoder that only\n"
+          "                 takes worse colours; default: ask, or stop in a script\n"
           "  -precision BITS\n"
           "                 size of the integers processing uses, 32 or 64 (default: 32)\n"
           "  -y             replace an existing output\n"
@@ -52,9 +71,13 @@ static const struct ValueOption {
 } value_options[] = {
     { "-i",      offsetof(VviOptions, input) },
     { "-o",      offsetof(VviOptions, output) },
+    { "-f",      offsetof(VviOptions, container) },
     { "-c:v",    offsetof(VviOptions, video_codec) },
     { "-crf",    offsetof(VviOptions, crf) },
     { "-preset", offsetof(VviOptions, preset) },
+    { "-c:a",    offsetof(VviOptions, audio_codec) },
+    { "-cadence", offsetof(VviOptions, cadence) },
+    { "-fallback", offsetof(VviOptions, fallback) },
 };
 
 /* Field the value of this option goes to, NULL when it is not one of them */
@@ -110,10 +133,11 @@ static int wrong(const char *what, const char *argument)
 }
 
 /* "dir/film.vob" -> "dir/film.vvi.mkv" */
-static char *default_output(const char *input)
+static char *default_output(const char *input, const char *extension)
 {
     const char *end = input + strlen(input);
     const char *dot = NULL;
+    size_t length;
     char *name;
 
     for (const char *p = end; p > input && p[-1] != '/' && p[-1] != '\\'; p--)
@@ -123,18 +147,35 @@ static char *default_output(const char *input)
         }
     if (dot)
         end = dot;
-    name = malloc((size_t)(end - input) + sizeof(".vvi.mkv"));
-    if (name) {
-        memcpy(name, input, (size_t)(end - input));
-        strcpy(name + (end - input), ".vvi.mkv");
-    }
+    length = (size_t)(end - input) + strlen(".vvi.") + strlen(extension) + 1;
+    name = malloc(length);
+    if (name)
+        snprintf(name, length, "%.*s.vvi.%s", (int)(end - input), input, extension);
     return name;
+}
+
+/* Asks on the console; anything but one of the numbers is the first choice, to stop */
+static int ask(void *context, const char *problem, const char *const *choices, int count)
+{
+    char line[32];
+    int answer;
+
+    (void)context;
+    fprintf(stderr, "vvi: %s\n", problem);
+    for (int i = 0; i < count; i++)
+        fprintf(stderr, "  %d  %s\n", i + 1, choices[i]);
+    fprintf(stderr, "Your choice [1]: ");
+    if (!fgets(line, sizeof(line), stdin))
+        return 0;
+    answer = atoi(line);
+    return answer >= 1 && answer <= count ? answer - 1 : 0;
 }
 
 static int run(int argc, char **argv)
 {
     VviOptions options = { 0 };
     char *made = NULL;
+    char extension[32] = "mkv";
     int ret;
 
     for (int i = 1; i < argc; i++) {
@@ -179,12 +220,24 @@ static int run(int argc, char **argv)
     }
     if (!options.input)
         return wrong("no input", "");
+    if (options.audio_codec && !vvi_audio_codec_valid(options.audio_codec))
+        return wrong("not copy, flac, alac, ac3 or aac: ", options.audio_codec);
+    if (options.cadence && !vvi_cadence_valid(options.cadence))
+        return wrong("neither integer nor decimal: ", options.cadence);
+    if (options.fallback && !vvi_fallback_valid(options.fallback))
+        return wrong("not stop, original, mkv, force, lossless, lossy or convert: ",
+                     options.fallback);
+    if (options.container &&
+        vvi_container_extension(options.container, extension, sizeof(extension)) < 0)
+        return wrong("no such format: ", options.container);
     if (!options.output) {
-        options.output = made = default_output(options.input);
+        options.output = made = default_output(options.input, extension);
         if (!made)
             return EXIT_FAILED;
     }
     options.progress = isatty(2);
+    if (isatty(0) && isatty(2))
+        options.ask = ask;
 
     ret = vvi_transcode(&options);
     free(made);
