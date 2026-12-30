@@ -55,4 +55,8 @@ int vvi_encoder_send(VviEncoder *encoder, AVFrame *picture);
    when a picture is needed, AVERROR_EOF when drained, or another error. */
 int vvi_encoder_receive(VviEncoder *encoder, AVPacket *packet);
 
+/* Does what it makes say that its pictures are made of two woven fields? Otherwise only the
+   container can. Those that nobody has checked count as no. */
+int vvi_encoder_says_fields(const AVCodec *encoder);
+
 #endif

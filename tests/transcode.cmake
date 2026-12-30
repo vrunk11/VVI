@@ -117,6 +117,35 @@ starts_with(${name} ${matroska})
 transcode(0 "written" ${name}.y4m ${name}.mp4 -y -f matroska -preset ultrafast)
 starts_with(${name}.mp4 ${matroska})
 
+# interlaced pictures: the video says it, or the container, or the output becomes Matroska
+set(woven ${WORK}/transcode-woven)
+file(READ ${input} video)
+string(REPLACE " Ip " " It " video "${video}")
+file(WRITE ${woven}.y4m "${video}")
+file(REMOVE ${woven}.mkv ${woven}.vvi.mkv)
+transcode(0 "with libx264" ${woven}.y4m ${woven}.ts -y -c:v libx264 -preset ultrafast)
+transcode(0 "with libx265" ${woven}.y4m ${woven}.mp4 -y -c:v libx265 -preset ultrafast)
+transcode(1 "neither libx265 nor mpegts can say.*-fallback mkv" ${woven}.y4m ${woven}.b.ts -y
+          -c:v libx265)
+if(EXISTS ${woven}.b.ts)
+    message(FATAL_ERROR "a refused output was written")
+endif()
+transcode(0 "written to ${woven}.mkv with libx265" ${woven}.y4m ${woven}.ts -y -c:v libx265
+          -preset ultrafast -fallback mkv)
+# copied: the container of the source was the only one to say it
+transcode(1 "neither hevc nor mpegts can say" ${woven}.mkv ${woven}.b.ts -y)
+transcode(0 "copied" ${woven}.mkv ${woven}.c.mkv -y)
+
+# HDR10 of an SDR source: 10 bits, in HEVC; not of an HDR one, nor quietly in 8 bits
+set(hdr ${WORK}/transcode-hdr)
+transcode(0 "with libx265" ${input} ${hdr}.mkv -y -hdr -preset ultrafast)
+transcode(1 "HDR already" ${hdr}.mkv ${hdr}.b.mkv -y -hdr)
+# and back; an SDR source is refused
+transcode(0 "with ffv1" ${hdr}.mkv ${hdr}.b.mkv -y -sdr -c:v ffv1)
+transcode(1 "does not say that it is in HDR" ${input} ${hdr}.b.mkv -y -sdr)
+transcode(0 "warning: HDR in 8 bits" ${input} ${hdr}.b.mkv -y -hdr -depth 8 -c:v libx264)
+transcode(0 "with libx264" ${input} ${hdr}.b.mp4 -y -hdr -white 200 -gamut source -c:v libx264)
+
 # timestamps that restart in the middle of a stream, as on DVD, are repaired
 set(part ${WORK}/transcode-part.ts)
 set(joined ${WORK}/transcode-joined.ts)

@@ -16,7 +16,7 @@
 #include <immintrin.h>
 #define HAVE_AVX2 1
 /* MSVC takes these instructions anywhere, the others where they are announced */
-#ifdef __GNUC__
+#if defined(__GNUC__) || defined(__clang__)
 #define AVX2 __attribute__((target("avx2")))
 #else
 #define AVX2

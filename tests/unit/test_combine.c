@@ -12,8 +12,10 @@
 
 #define TAPS 9
 #define SIZE 300
+/* the longest line, one sample out of 4, and what may be read beyond it */
+#define LENGTH (4 * SIZE + 64)
 
-static int64_t samples[TAPS][2 * SIZE + 64];
+static int64_t samples[TAPS][LENGTH];
 static int64_t made[SIZE], plain[SIZE];
 
 static uint32_t next(void)
@@ -35,7 +37,7 @@ static int check(int bits, int taps, int count, int stride)
         weights[taps - 1] -= weights[i];
     for (int i = 0; i < taps; i++) {
         from[i] = samples[i];
-        for (int x = 0; x < 2 * SIZE + 64; x++) {
+        for (int x = 0; x < LENGTH; x++) {
             /* half beyond black and white on both sides */
             const int64_t unit = INT64_C(1) << (bits == 64 ? 48 : bits - 2);
             const int64_t value = (int64_t)(next() >> 12) * (2 * unit >> 20) - unit / 2;

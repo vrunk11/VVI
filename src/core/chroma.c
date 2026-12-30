@@ -310,7 +310,7 @@ int vvi_chroma_new(VviChroma **chroma, const VviFormat *from, const VviFormat *t
         return AVERROR(ENOMEM);
     state->from = *from;
     state->to = *to;
-    state->bits = bits == 64 ? 64 : fast ? 16 : 32;
+    state->bits = bits ? bits : fast ? 16 : 32;
     if ((ret = make_kernels(state, settings)) < 0 || (ret = make_room(state)) < 0) {
         vvi_chroma_free(state);
         return ret;
@@ -333,6 +333,27 @@ void vvi_chroma_free(VviChroma *state)
     av_free(state->made);
     av_free(state->plane.data);
     av_free(state);
+}
+
+void vvi_chroma_resample(const VviChroma *state, const VviPlane *from, const VviPlane *to,
+                         enum VviField field)
+{
+    const Kernel *kernel = &state->down[field == VVI_WHOLE ? PICTURE : FIELDS + field - VVI_TOP];
+    const int bits = state->bits;
+    void *line = (uint8_t *)state->line + state->margin * (bits / 8);
+
+    for (int y = 0; y < to->height; y++) {
+        if (changes_nothing(kernel))
+            memcpy(line, line_of(from, bits, y), from->width * (size_t)(bits / 8));
+        else
+            filter_column(state, kernel, bits, from, 0, 1, y, line);
+        if (changes_nothing(&state->across)) {
+            memcpy(line_of(to, bits, y), line, to->width * (size_t)(bits / 8));
+        } else {
+            repeat_ends(line, bits, from->width, state->margin);
+            filter_line(state, bits, line, line_of(to, bits, y), to->width);
+        }
+    }
 }
 
 /* Down first, on the lines of the source, then across */

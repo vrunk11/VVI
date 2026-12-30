@@ -5,8 +5,8 @@ A video restoration and scaling tool built on the FFmpeg libraries.
 Give it a video, get the result: sensible defaults out of the box, and every processing step
 stays adjustable so it can fit into your own workflow.
 
-**Status:** early development. It reads a video, re-encodes its picture and copies the rest;
-no picture processing yet.
+**Status:** early development. It reads a video, re-encodes its picture and copies the rest.
+The only processing so far makes HDR10 of SDR, and SDR of HDR.
 
 The output keeps what the source is: size, 8 to 16 bits, 4:2:0, 4:2:2, 4:4:4 or RGB,
 colorimetry, HDR10 and HLG. The encoder is like the source when there is one, or better.
@@ -16,6 +16,32 @@ worse, 4:2:0 for 4:2:2 for example, vvi asks whether to convert or stop; `-fallb
 accepts beforehand. When no step of vvi converts, the end of the chain does: the subsampling of
 chroma by a Kaiser-windowed sinc, across and down, and the rest by FFmpeg.
 HDR10+ and Dolby Vision metadata is not written yet.
+
+`-hdr` makes HDR10 of an SDR source, that looks as it does on an SDR television. Televisions stretch
+the colours of SDR to those they have, but show HDR as it is written, which looks dull: the stretch
+is written in the file. `-gamut` says how far: `source` is faithful, `p3` is the default, `bt2020`
+is the most. `-white` is the brightness of white, in nits: 400 by default. Highlights are not
+raised above it. The output has 10 bits at least, in HEVC unless `-c:v` says otherwise. A source
+already in HDR is refused.
+
+`-sdr` does the opposite, for PQ and HLG sources: BT.709 as all SDR is written, so that a
+television stretches its colours as usual. Where colours are more saturated than BT.709 can hold,
+the most saturated ones are pressed, just enough for all to fit: as with overshoots, the same way
+for the whole picture, and it comes and goes slowly, over 2 seconds at most (`-window` makes it
+shorter). Other pictures keep all their saturation. `-white` is the light of the source that the
+SDR white stands for, 203 nits by default: highlights are pressed under it. More keeps more of
+them, and is darker. The output has 2 more bits than the source, up to 12, when the encoder can.
+Many televisions cannot read HEVC in 12 bits: `-depth 10` is for them. Dynamic metadata (HDR10+,
+Dolby Vision) is not used.
+
+Without either, HDR stays HDR and SDR stays SDR.
+
+Interlaced pictures stay interlaced, with their two fields woven together. A source is interlaced
+as soon as its container or its video says so. Everything that processes it gets the fields apart,
+as two pictures of half the height, until something deinterlaces it. MPEG-2 pictures that say that
+both fields were taken at once (2:2) are processed whole. When neither the encoder nor the
+container can say that the output is interlaced, vvi asks whether to switch to mkv, which can;
+`-fallback mkv` accepts beforehand.
 
 Processing works on 32-bit integers (64 with `-precision 64`): samples are shifted up on the way
 in and rounded once, on the way out. The output has the depth of the source. When processing can go
@@ -34,6 +60,8 @@ pictures per second in 4:2:0.
 vvi film.vob                 # writes film.vvi.mkv
 vvi film.vob out.mkv -crf 16
 vvi film.vob -f mp4          # writes film.vvi.mp4
+vvi film.vob -hdr -white 300 # HDR10, a little darker than usual
+vvi film.mkv -sdr            # SDR in 12 bits of an HDR10 film
 vvi film.vob -cadence decimal # 24 pictures per second become 23.976
 ```
 

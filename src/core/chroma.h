@@ -18,13 +18,18 @@ typedef struct VviChroma VviChroma;
 /* Is this a case for it: from a YUV layout to another, and nothing else to convert? */
 int vvi_chroma_suits(const VviFormat *from, const VviFormat *to);
 
-/* bits: 64 for more precision, 0 for the usual one. settings: NULL for the usual ones.
-   Returns 0 or a negative AVERROR. */
+/* bits: size of the samples it computes with, 0 for the fewest that suit both formats.
+   settings: NULL for the usual ones. Returns 0 or a negative AVERROR. */
 int vvi_chroma_new(VviChroma **chroma, const VviFormat *from, const VviFormat *to, int bits,
                    const VviChromaSettings *settings);
 void vvi_chroma_free(VviChroma *chroma);
 
 /* Replaces the contents of the picture. Interlaced ones are converted field by field. */
 int vvi_chroma_convert(VviChroma *chroma, AVFrame *picture);
+
+/* For a step: one component inside the chain, U or V, whose samples have the `bits` given above,
+   32 or 64. Nothing is clipped. field: that of the pictures it was made for. */
+void vvi_chroma_resample(const VviChroma *chroma, const VviPlane *from, const VviPlane *to,
+                         enum VviField field);
 
 #endif

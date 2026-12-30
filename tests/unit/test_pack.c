@@ -74,9 +74,9 @@ static int gain_process(void *state, VviPicture *picture, VviNext *next)
     return vvi_next(next, picture);
 }
 
-static const VviStepType mirror = { "mirror", 0, NULL, mirror_process, NULL, NULL };
+static const VviStepType mirror = { "mirror", 0, NULL, mirror_process, NULL, NULL, 0 };
 static const VviStepType gain = {
-    "gain", sizeof(AVRational), gain_open, gain_process, NULL, NULL
+    "gain", sizeof(AVRational), gain_open, gain_process, NULL, NULL, 0
 };
 
 static int keep(void *context, const VviFormat *format, AVFrame *picture)
@@ -154,7 +154,7 @@ static int bold_process(void *state, VviPicture *picture, VviNext *next)
     return vvi_next(next, picture);
 }
 
-static const VviStepType bold = { "bold", 0, bold_open, bold_process, NULL, NULL };
+static const VviStepType bold = { "bold", 0, bold_open, bold_process, NULL, NULL, 0 };
 
 #define SIDE 128                /* SIDE * SIDE levels: 14 bits */
 

@@ -24,15 +24,20 @@ add_library(libvvi STATIC
     src/core/chroma.c
     src/core/combine.c
     src/core/convert.c
+    src/core/fields.c
     src/core/fifo.c
     src/core/format.c
+    src/core/light.c
     src/core/pack.c
+    src/core/parallel.c
     src/core/picture.c
     src/core/rolloff.c
     src/core/cadence.c
     src/core/transcode.c
     src/core/version.c
     src/core/window.c
+    src/filters/hdr/hdr.c
+    src/filters/sdr/sdr.c
     src/io/container.c
     src/io/encoder.c
     src/io/fallback.c
@@ -49,6 +54,10 @@ target_compile_definitions(libvvi PRIVATE
     VVI_VERSION="${PROJECT_VERSION}"
     VVI_COMMIT="${VVI_COMMIT}")
 target_link_libraries(libvvi PUBLIC PkgConfig::FFMPEG)
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(libvvi PUBLIC Threads::Threads)
+endif()
 # the mathematical functions are a library of their own on Linux
 find_library(MATH_LIBRARY m)
 if(MATH_LIBRARY AND NOT MSVC)
@@ -75,7 +84,7 @@ include(CTest)
 if(BUILD_TESTING)
     # tests/unit/test_<name>.c
     foreach(name IN ITEMS version fifo chain timeline rolloff window pack encoder cadence sound
-            pixels chroma combine)
+            pixels chroma combine hdr sdr)
         add_executable(test_${name} tests/unit/test_${name}.c)
         target_link_libraries(test_${name} PRIVATE libvvi)
         add_test(NAME ${name} COMMAND test_${name})

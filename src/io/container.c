@@ -86,3 +86,36 @@ int vvi_codec_is_lossless(enum AVCodecID codec)
     return descriptor && (descriptor->props & AV_CODEC_PROP_LOSSLESS) &&
            !(descriptor->props & AV_CODEC_PROP_LOSSY);
 }
+
+int vvi_interlaced(enum AVFieldOrder order)
+{
+    return order != AV_FIELD_UNKNOWN && order != AV_FIELD_PROGRESSIVE;
+}
+
+/* WebM only says that there are fields, not which one is first */
+int vvi_container_says_fields(const AVOutputFormat *container)
+{
+    static const char *const names[] = { "matroska", "mov", "mp4", "yuv4mpegpipe" };
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+        if (!strcmp(container->name, names[i]))
+            return 1;
+    return 0;
+}
+
+int vvi_codec_says_fields(enum AVCodecID codec)
+{
+    switch (codec) {
+    case AV_CODEC_ID_H264:
+    case AV_CODEC_ID_MPEG2VIDEO:
+    case AV_CODEC_ID_MPEG4:
+    case AV_CODEC_ID_VC1:
+    case AV_CODEC_ID_FFV1:
+    case AV_CODEC_ID_PRORES:
+    case AV_CODEC_ID_DNXHD:
+    case AV_CODEC_ID_DVVIDEO:
+        return 1;
+    default:
+        return 0;
+    }
+}

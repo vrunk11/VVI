@@ -28,6 +28,13 @@ typedef struct VviOptions {
     int bits;                 /* of the samples during processing: 32, 64; 0: 32 */
     int depth;                /* of the output; 0: like the source, or the fewest
                                  more that keep what goes beyond black and white */
+    int hdr;                  /* makes HDR10 of an SDR source, in 10 bits at least */
+    int sdr;                  /* makes SDR of an HDR source, with 2 more bits, up to 12 */
+    int white;                /* with either: light of the SDR white, in cd/m2; 0: 400 with
+                                 hdr, 203 with sdr */
+    const char *gamut;        /* with hdr: what the colours are taken for, "source" (as they
+                                 are), "p3" or "bt2020", more saturated; NULL: "p3". With
+                                 sdr, the same undoes it; NULL: "source", as all SDR */
     int window;               /* seconds over which what goes beyond black and white
                                  is brought back; 0: by the size of the pictures */
     int lossless;             /* video_codec loses nothing, where it can */
@@ -57,6 +64,9 @@ int vvi_audio_codec_valid(const char *name);
 
 /* Is this one of the answers above? */
 int vvi_fallback_valid(const char *name);
+
+/* Is this one of the gamuts above? */
+int vvi_gamut_valid(const char *name);
 
 /* Is this "integer" or "decimal"? */
 int vvi_cadence_valid(const char *variant);

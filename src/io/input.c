@@ -6,6 +6,7 @@
  */
 #include <math.h>
 
+#include "container.h"
 #include "input.h"
 
 int vvi_input_open(VviInput *input, const char *path)
@@ -96,6 +97,61 @@ int vvi_input_send(VviInput *input, const AVPacket *packet)
     return ret;
 }
 
+/* MPEG-2 says in its header whether every picture is progressive. When it does not, as on DVD,
+   interlaced ones may come at any time, even if the first ones are 2:2. */
+static int may_interlace(const AVCodecParameters *video)
+{
+    const uint8_t *data = video->extradata;
+
+    if (video->codec_id != AV_CODEC_ID_MPEG2VIDEO)
+        return 0;
+    /* the sequence extension: start code, 4 bits of type, 8 of profile and level, the flag */
+    for (int i = 0; i + 5 < video->extradata_size; i++)
+        if (!data[i] && !data[i + 1] && data[i + 2] == 1 && data[i + 3] == 0xB5 &&
+            data[i + 4] >> 4 == 1)
+            return !(data[i + 5] & 8);
+    return 0;
+}
+
+/* Interlaced as soon as one of them says so: the container, or the video itself. Many codecs,
+   such as UtVideo, know nothing of fields, and many containers neither. */
+enum AVFieldOrder vvi_input_field_order(const VviInput *input)
+{
+    const enum AVFieldOrder video = input->decoder->field_order;
+
+    return vvi_interlaced(video) ? video :
+           input->format->streams[input->video]->codecpar->field_order;
+}
+
+/* Marks the pictures made of two woven fields, and only those */
+static void mark_fields(VviInput *input, AVFrame *frame)
+{
+    const enum AVFieldOrder order = vvi_input_field_order(input);
+    const enum AVCodecID codec = input->decoder->codec_id;
+
+    /* for these codecs it means that the picture is a single field */
+    if ((codec == AV_CODEC_ID_HEVC || codec == AV_CODEC_ID_VVC) &&
+        (frame->flags & AV_FRAME_FLAG_INTERLACED)) {
+        frame->flags &= ~AV_FRAME_FLAG_INTERLACED;
+        if (!input->fields_reported)
+            fputs("vvi: warning: each picture of the source is a single field, they stay apart\n",
+                  stderr);
+        input->fields_reported = 1;
+        return;
+    }
+    if ((frame->flags & AV_FRAME_FLAG_INTERLACED) || !vvi_interlaced(order))
+        return;
+    /* 2:2, both fields taken at once: MPEG-2 says it for each picture, and that its chroma is
+       that of a whole one. With the other codecs a picture without the mark proves nothing. */
+    if (codec == AV_CODEC_ID_MPEG2VIDEO)
+        return;
+    frame->flags |= AV_FRAME_FLAG_INTERLACED;
+    if (order == AV_FIELD_TT || order == AV_FIELD_TB)
+        frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
+    else
+        frame->flags &= ~AV_FRAME_FLAG_TOP_FIELD_FIRST;
+}
+
 int vvi_input_receive(VviInput *input, AVFrame *frame)
 {
     AVStream *stream = input->format->streams[input->video];
@@ -105,6 +161,7 @@ int vvi_input_receive(VviInput *input, AVFrame *frame)
 
     if (ret < 0)
         return ret;
+    mark_fields(input, frame);
 
     pts = frame->best_effort_timestamp;
     if (pts == AV_NOPTS_VALUE)
@@ -178,10 +235,10 @@ VviFormat vvi_input_format(const VviInput *input, const AVFrame *frame)
         .pixels = frame->format,
         .variable_rate = variable(stream),
         .sample_aspect = av_guess_sample_aspect_ratio(input->format, stream, (AVFrame *)frame),
-        .field_order = input->decoder->field_order,
         .color = vvi_color_of(frame),
     };
     const AVRational rate = vvi_input_rate(input);
+    const enum AVFieldOrder order = vvi_input_field_order(input);
 
     format.frame_rate = rate.num > 0 && rate.den > 0 ? av_div_q(rate, input->stretch) : rate;
 
@@ -192,6 +249,13 @@ VviFormat vvi_input_format(const VviInput *input, const AVFrame *frame)
     if (frame->flags & AV_FRAME_FLAG_INTERLACED)
         format.field_order = frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? AV_FIELD_TT
                                                                           : AV_FIELD_BB;
+    /* a 2:2 picture may come first, and others after it */
+    else
+        format.field_order = input->fields_reported ? AV_FIELD_PROGRESSIVE : order;
+    /* a 2:2 picture says nothing of the others: under a 3:2 pulldown its first field alternates.
+       Discs start with the top one. */
+    if (!vvi_interlaced(format.field_order) && may_interlace(stream->codecpar))
+        format.field_order = AV_FIELD_TT;
     return format;
 }
 

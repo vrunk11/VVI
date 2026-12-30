@@ -483,9 +483,14 @@ static int copy_presentation(AVCodecParameters *to, const AVCodecParameters *fro
     return 0;
 }
 
+/* What the encoder is chosen after */
 static enum AVCodecID source_codec(const VviOutput *output)
 {
-    return output->input->format->streams[output->input->video]->codecpar->codec_id;
+    const enum AVCodecID source =
+        output->input->format->streams[output->input->video]->codecpar->codec_id;
+
+    /* televisions only take HDR10 in HEVC, or in AV1 */
+    return output->options->hdr && !vvi_codec_is_lossless(source) ? AV_CODEC_ID_HEVC : source;
 }
 
 VviEncoderChoice vvi_output_choose(const VviOutput *output, enum AVPixelFormat pixels)

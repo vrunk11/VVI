@@ -242,6 +242,18 @@ static int describe_colors(AVCodecContext *codec, const VviColor *color)
     return ret;
 }
 
+int vvi_encoder_says_fields(const AVCodec *encoder)
+{
+    static const char *const names[] = {
+        "libx264", "mpeg2video", "mpeg4", "ffv1", "prores", "prores_aw", "prores_ks", "dnxhd",
+    };
+
+    for (size_t i = 0; i < COUNT(names); i++)
+        if (!strcmp(encoder->name, names[i]))
+            return 1;
+    return 0;
+}
+
 int vvi_encoder_open(VviEncoder *encoder, const VviOptions *options, const VviFormat *format,
                      enum AVCodecID source, const AVOutputFormat *container)
 {
@@ -289,6 +301,9 @@ int vvi_encoder_open(VviEncoder *encoder, const VviOptions *options, const VviFo
     codec->framerate = format->frame_rate;
     codec->sample_aspect_ratio = format->sample_aspect;
     codec->field_order = format->field_order;
+    /* the lines of each field together, and the stream says so */
+    if (vvi_interlaced(format->field_order) && vvi_encoder_says_fields(found))
+        codec->flags |= AV_CODEC_FLAG_INTERLACED_DCT | AV_CODEC_FLAG_INTERLACED_ME;
 
     codec->thread_count = 0;
     codec->flags |= AV_CODEC_FLAG_FRAME_DURATION;

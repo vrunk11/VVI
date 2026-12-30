@@ -5,6 +5,7 @@
  * SPDX-FileCopyrightText: 2026 vrunk11
  */
 #include <math.h>
+#include <string.h>
 
 #include <libavutil/common.h>
 #include <libavutil/error.h>
@@ -53,7 +54,7 @@ static void count_close(void *state)
 }
 
 static const VviStepType widen = {
-    "widen", sizeof(VviFormat), widen_open, widen_process, NULL, count_close
+    "widen", sizeof(VviFormat), widen_open, widen_process, NULL, count_close, 0
 };
 
 /* Doubles the rate, as a deinterlacer does */
@@ -87,7 +88,7 @@ static int twice_process(void *state, VviPicture *picture, VviNext *next)
     return vvi_next(next, second);
 }
 
-static const VviStepType twice = { "twice", 0, twice_open, twice_process, NULL, count_close };
+static const VviStepType twice = { "twice", 0, twice_open, twice_process, NULL, count_close, 0 };
 
 /* Keeps a picture until the following one, as a temporal filter does */
 static int late_process(void *state, VviPicture *picture, VviNext *next)
@@ -115,7 +116,7 @@ static void late_close(void *state)
 }
 
 static const VviStepType late = {
-    "late", sizeof(VviPicture *), NULL, late_process, late_finish, late_close
+    "late", sizeof(VviPicture *), NULL, late_process, late_finish, late_close, 0
 };
 
 /* Goes as far beyond white as it is told for each picture, in values of 255 */
@@ -141,7 +142,7 @@ static int flash_process(void *state, VviPicture *picture, VviNext *next)
 }
 
 static const VviStepType flash = {
-    "flash", sizeof(int *), flash_open, flash_process, NULL, NULL
+    "flash", sizeof(int *), flash_open, flash_process, NULL, NULL, 0
 };
 
 #define FLASHES 500             /* 20 seconds */
@@ -191,7 +192,7 @@ static int merge_process(void *state, VviPicture *picture, VviNext *next)
 }
 
 static const VviStepType merge = {
-    "merge", sizeof(VviPicture *), merge_open, merge_process, late_finish, late_close
+    "merge", sizeof(VviPicture *), merge_open, merge_process, late_finish, late_close, 0
 };
 
 /* Sends every picture twice at the same time */
@@ -208,7 +209,7 @@ static int stutter_process(void *state, VviPicture *picture, VviNext *next)
     return vvi_next(next, copy);
 }
 
-static const VviStepType stutter = { "stutter", 0, NULL, stutter_process, NULL, NULL };
+static const VviStepType stutter = { "stutter", 0, NULL, stutter_process, NULL, NULL, 0 };
 
 /* Announces nothing but sends another size */
 static int liar_process(void *state, VviPicture *picture, VviNext *next)
@@ -218,7 +219,7 @@ static int liar_process(void *state, VviPicture *picture, VviNext *next)
     return vvi_next(next, picture);
 }
 
-static const VviStepType liar = { "liar", 0, NULL, liar_process, NULL, NULL };
+static const VviStepType liar = { "liar", 0, NULL, liar_process, NULL, NULL, 0 };
 
 /* HDR in, SDR out: announces it, and forgets to describe its pictures */
 static int dim_open(void *state, const void *settings, const VviFormat *in,
@@ -243,7 +244,7 @@ static int dim_process(void *state, VviPicture *picture, VviNext *next)
     return vvi_next(next, picture);
 }
 
-static const VviStepType dim = { "dim", 0, dim_open, dim_process, NULL, NULL };
+static const VviStepType dim = { "dim", 0, dim_open, dim_process, NULL, NULL, 0 };
 
 typedef struct Seen {
     int pictures;
@@ -309,7 +310,7 @@ static int open_up_process(void *state, VviPicture *picture, VviNext *next)
 }
 
 static const VviStepType opener = {
-    "opener", sizeof(VviFormat), open_up, open_up_process, NULL, count_close
+    "opener", sizeof(VviFormat), open_up, open_up_process, NULL, count_close, 0
 };
 
 static int suits(const VviFormat *from, const VviFormat *target, unsigned missing)
@@ -398,6 +399,184 @@ static int check_target(void)
     CHECK(seen[0] == AV_PIX_FMT_YUV422P10);
     /* nobody makes another rate */
     CHECK(run_target(NULL, NULL, AV_PIX_FMT_YUV422P, film, seen) < 0);
+    return 0;
+}
+
+/* What the steps below saw: which field, one digit for each picture */
+static char seen_fields[64];
+static int delivered, delivered_woven, spread;
+
+/* Spreads each line on the next one: it would mix two fields woven together */
+static int blur_process(void *state, VviPicture *picture, VviNext *next)
+{
+    const VviFormat *format = state;
+    char *seen = seen_fields + strlen(seen_fields);
+
+    if (picture->info->flags & AV_FRAME_FLAG_INTERLACED ||
+        picture->planes[0].height != format->height)
+        return AVERROR_BUG;
+    *seen = (char)('0' + format->field);
+    for (int i = 0; i < picture->count; i++)
+        for (int y = 0; y + 1 < picture->planes[i].height; y++)
+            for (int x = 0; x < picture->planes[i].width; x++)
+                vvi_line32(picture, i, y)[x] = vvi_line32(picture, i, y)[x] / 2 +
+                                               vvi_line32(picture, i, y + 1)[x] / 2;
+    return vvi_next(next, picture);
+}
+
+static int keep_format(void *state, const void *settings, const VviFormat *in,
+                       const VviFormat *target, VviFormat *out)
+{
+    (void)settings;
+    (void)target;
+    (void)out;
+    *(VviFormat *)state = *in;
+    return 0;
+}
+
+static const VviStepType blur = {
+    "blur", sizeof(VviFormat), keep_format, blur_process, NULL, count_close, 0
+};
+
+/* Holds one picture back, as a filter that looks at the next one does */
+static int hold_process(void *state, VviPicture *picture, VviNext *next)
+{
+    VviPicture **held = state, *before = *held;
+
+    *held = picture;
+    return before ? vvi_next(next, before) : 0;
+}
+
+static int hold_finish(void *state, VviNext *next)
+{
+    return hold_process(state, NULL, next);
+}
+
+static const VviStepType hold = {
+    "hold", sizeof(VviPicture *), NULL, hold_process, hold_finish, count_close, 0
+};
+
+/* Loses the bottom fields */
+static int lose_process(void *state, VviPicture *picture, VviNext *next)
+{
+    if (((const VviFormat *)state)->field != VVI_BOTTOM)
+        return vvi_next(next, picture);
+    vvi_picture_free(picture);
+    return 0;
+}
+
+static const VviStepType lose = {
+    "lose", sizeof(VviFormat), keep_format, lose_process, NULL, NULL, 0
+};
+
+/* Gets the fields woven, and sends pictures that are not interlaced any more */
+static int bob_open(void *state, const void *settings, const VviFormat *in,
+                    const VviFormat *target, VviFormat *out)
+{
+    out->field_order = AV_FIELD_PROGRESSIVE;
+    return keep_format(state, settings, in, target, out);
+}
+
+static int bob_process(void *state, VviPicture *picture, VviNext *next)
+{
+    VviPicture *second;
+    int ret;
+
+    (void)state;
+    if (!(picture->info->flags & AV_FRAME_FLAG_INTERLACED) || picture->planes[0].height != 18)
+        return AVERROR_BUG;
+    picture->info->flags &= ~AV_FRAME_FLAG_INTERLACED;
+    if (!(second = vvi_picture_copy(picture)))
+        return AVERROR(ENOMEM);
+    vvi_picture_part(picture, 0, 2);
+    vvi_picture_part(second, 1, 2);
+    ret = vvi_next(next, picture);
+    if (ret >= 0)
+        return vvi_next(next, second);
+    vvi_picture_free(second);
+    return ret;
+}
+
+static const VviStepType bob = {
+    "bob", sizeof(VviFormat), bob_open, bob_process, NULL, NULL, 1
+};
+
+/* Even lines are at 60 and odd ones at 200, when nothing mixed them */
+static int see_fields(void *context, const VviFormat *format, AVFrame *picture)
+{
+    int64_t *last = context;
+
+    if (picture->height != 18 || format->height != 18 || picture->pts <= *last)
+        return AVERROR_BUG;
+    *last = picture->pts;
+    delivered++;
+    delivered_woven += !!(picture->flags & AV_FRAME_FLAG_INTERLACED);
+    for (int i = 0; i < 3; i++)
+        for (int y = 0; y < (i ? 9 : 18); y++)
+            spread += picture->data[i][y * picture->linesize[i] + 3] != (y % 2 ? 200 : 60);
+    return 0;
+}
+
+/* pictures: i for an interlaced one, p for another */
+static int run_fields(const char *pictures, const VviStepType *a, const VviStepType *b,
+                      const VviStepType *c)
+{
+    const VviStepType *const steps[] = { a, b, c };
+    const VviFormat format = {
+        .width = 16, .height = 18, .pixels = AV_PIX_FMT_YUV420P, .frame_rate = { 25, 1 },
+        .field_order = AV_FIELD_TT,
+    };
+    int64_t last = -1;
+    VviChain *chain = vvi_chain_new(see_fields, &last);
+    int ret = 0;
+
+    memset(seen_fields, 0, sizeof(seen_fields));
+    delivered = delivered_woven = spread = 0;
+    for (int i = 0; ret >= 0 && i < 3; i++)
+        ret = steps[i] ? vvi_chain_add(chain, steps[i], NULL) : 0;
+    if (ret >= 0)
+        ret = vvi_chain_open(chain, &format, 0);
+    for (int n = 0; ret >= 0 && pictures[n]; n++) {
+        AVFrame *picture = av_frame_alloc();
+
+        picture->format = format.pixels;
+        picture->width = 16;
+        picture->height = 18;
+        picture->pts = n * 2 * FIELD;
+        picture->duration = 2 * FIELD;
+        if (pictures[n] == 'i')
+            picture->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
+        ret = av_frame_get_buffer(picture, 0);
+        for (int i = 0; ret >= 0 && i < 3; i++)
+            for (int y = 0; y < (i ? 9 : 18); y++)
+                memset(picture->data[i] + y * picture->linesize[i], y % 2 ? 200 : 60, i ? 8 : 16);
+        if (ret >= 0)
+            ret = vvi_chain_push(chain, picture);
+        av_frame_free(&picture);
+    }
+    if (ret >= 0)
+        ret = vvi_chain_finish(chain);
+    vvi_chain_free(chain);
+    return ret;
+}
+
+/* Steps get the fields apart until a deinterlacer, and the output gets them woven */
+static int check_fields(void)
+{
+    CHECK(run_fields("iii", &blur, &blur, NULL) == 0);
+    CHECK(!strcmp(seen_fields, "112211221122") && !spread);
+    CHECK(delivered == 3 && delivered_woven == 3);
+    /* pictures that are not interlaced stay whole */
+    CHECK(run_fields("pp", &blur, NULL, NULL) == 0);
+    CHECK(!strcmp(seen_fields, "00") && spread && !delivered_woven);
+    /* apart before the deinterlacer, whole after it */
+    CHECK(run_fields("ii", &blur, &bob, &blur) == 0);
+    CHECK(!strcmp(seen_fields, "12001200") && delivered == 4 && !delivered_woven);
+    /* what a step holds leaves in order when the source goes from one kind to the other */
+    closed = 0;
+    CHECK(run_fields("iippipii", &hold, &hold, NULL) == 0);
+    CHECK(delivered == 8 && delivered_woven == 5 && !spread && closed > 2);
+    CHECK(run_fields("i", &lose, NULL, NULL) < 0);
     return 0;
 }
 
@@ -535,5 +714,6 @@ int main(void)
     CHECK(push(chain, 0) == AVERROR_BUG);
     vvi_chain_free(chain);
     CHECK(check_target() == 0);
+    CHECK(check_fields() == 0);
     return 0;
 }

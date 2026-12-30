@@ -42,10 +42,21 @@ static void usage(FILE *out)
           "  -depth BITS    bits per sample of the output, 8 to 16 (default: like the source,\n"
           "                 with the fewest more that keep what processing\n"
           "                 puts beyond black and white)\n"
+          "  -hdr           make HDR10 of an SDR source, that looks as it does on an SDR\n"
+          "                 television; in 10 bits at least, HEVC unless -c:v says otherwise\n"
+          "  -sdr           make SDR of an HDR source, as saturated as what is made in SDR;\n"
+          "                 with 2 more bits than the source, up to 12\n"
+          "  -white NITS    how bright the SDR white is, 1 to 4000: with -hdr, more is\n"
+          "                 brighter (default: 400); with -sdr, more is darker and presses\n"
+          "                 highlights less (default: 203)\n"
+          "  -gamut NAME    with -hdr, its saturation: source (faithful), p3 (as televisions\n"
+          "                 stretch SDR) or bt2020 (the most) (default: p3); with -sdr the\n"
+          "                 same names undo that, and are duller (default: source)\n"
           "  -window SECONDS\n"
           "                 length of the smooth change around pictures that go beyond\n"
           "                 black or white, 1 to 60 (default: by picture size, 10 up\n"
-          "                 to 1080p, 8 in 4K, 6 in 8K); half of it is held in memory\n"
+          "                 to 1080p, 8 in 4K, 6 in 8K); half of it is held in memory;\n"
+          "                 for the colours of -sdr, 2 at most\n"
           "  -cadence VARIANT\n"
           "                 integer (23.976 becomes 24, 59.94 becomes 60) or decimal (24\n"
           "                 becomes 23.976, 60 becomes 59.94), to suit the screen; every\n"
@@ -78,6 +89,7 @@ static const struct ValueOption {
     { "-c:a",    offsetof(VviOptions, audio_codec) },
     { "-cadence", offsetof(VviOptions, cadence) },
     { "-fallback", offsetof(VviOptions, fallback) },
+    { "-gamut",  offsetof(VviOptions, gamut) },
 };
 
 /* Field the value of this option goes to, NULL when it is not one of them */
@@ -99,6 +111,7 @@ static const struct NumberOption {
     { "-depth",     offsetof(VviOptions, depth), { 8, 9, 10, 12, 14, 16 }, 0 },
     { "-precision", offsetof(VviOptions, bits),  { 32, 64 }, 0 },
     { "-window",    offsetof(VviOptions, window), { 0 }, 60 },
+    { "-white",     offsetof(VviOptions, white), { 0 }, 4000 },
 };
 
 static const struct NumberOption *number_option(const char *name)
@@ -196,6 +209,10 @@ static int run(int argc, char **argv)
             options.overwrite = 1;
             continue;
         }
+        if (!strcmp(argument, "-hdr") || !strcmp(argument, "-sdr")) {
+            *(argument[1] == 'h' ? &options.hdr : &options.sdr) = 1;
+            continue;
+        }
         if (value || number) {
             if (++i == argc)
                 return wrong("a value is missing after ", argument);
@@ -227,6 +244,12 @@ static int run(int argc, char **argv)
     if (options.fallback && !vvi_fallback_valid(options.fallback))
         return wrong("not stop, original, mkv, force, lossless, lossy or convert: ",
                      options.fallback);
+    if (options.gamut && !vvi_gamut_valid(options.gamut))
+        return wrong("not source, p3 or bt2020: ", options.gamut);
+    if (options.hdr && options.sdr)
+        return wrong("-hdr and -sdr are the opposite of each other", "");
+    if (!options.hdr && !options.sdr && (options.white || options.gamut))
+        return wrong("-white and -gamut need -hdr or -sdr", "");
     if (options.container &&
         vvi_container_extension(options.container, extension, sizeof(extension)) < 0)
         return wrong("no such format: ", options.container);

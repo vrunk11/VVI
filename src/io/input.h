@@ -22,6 +22,7 @@ typedef struct VviInput {
     int64_t next_pts;       /* expected timestamp of the next picture */
     int64_t last_pts;       /* of the last one, once there is one */
     int64_t damaged;        /* packets the decoder refused */
+    int fields_reported;    /* said once */
     VviTimeline timeline;
 } VviInput;
 
@@ -50,5 +51,8 @@ AVRational vvi_input_base_rate(const VviInput *input);
 int vvi_input_is_variable(const VviInput *input);
 /* Format of the decoded pictures, from the first of them */
 VviFormat vvi_input_format(const VviInput *input, const AVFrame *frame);
+
+/* How the fields are woven, as far as is known before the first picture */
+enum AVFieldOrder vvi_input_field_order(const VviInput *input);
 
 #endif

@@ -50,6 +50,16 @@ typedef struct VviStepType {
     /* Called once for every step whose open was called, even if it failed.
        Optional. */
     void (*close)(void *state);
+
+    /* Interlaced pictures, marked with AV_FRAME_FLAG_INTERLACED in info->flags, are two
+       pictures taken one after the other and woven together. A step gets them apart, as
+       pictures of half the height in->field tells which: the chain opens the step once more for
+       each field, with a state of its own, and weaves them again afterwards. A step that does
+       not send as many pictures for one as for the other stops the program.
+       A deinterlacer sets this, and gets them woven. It clears the flag of the pictures it
+       sends, which are whole ones from there on, and sets out->field_order to
+       AV_FIELD_PROGRESSIVE. */
+    int woven;
 } VviStepType;
 
 typedef struct VviChain VviChain;
@@ -61,8 +71,8 @@ typedef int (*VviReceiver)(void *context, const VviFormat *format, AVFrame *pict
 VviChain *vvi_chain_new(VviReceiver receiver, void *context);
 void vvi_chain_free(VviChain *chain);
 
-/* Adds a step at the end. settings is read when the chain opens and must
-   still exist then. */
+/* Adds a step at the end. settings must exist as long as the chain: it is read when the chain
+   opens, and again when the first interlaced picture comes. */
 int vvi_chain_add(VviChain *chain, const VviStepType *type, const void *settings);
 /* No step: the pictures come out as they went in */
 int vvi_chain_is_empty(const VviChain *chain);
@@ -77,7 +87,7 @@ int vvi_chain_set_target(VviChain *chain, const VviFormat *target);
 /* A step that only runs when it is needed, after the others */
 typedef struct VviConverter {
     const VviStepType *type;
-    const void *settings;       /* read when the chain opens */
+    const void *settings;       /* must exist as long as the chain */
     /* Is this a case for it? `missing` is vvi_differences(from, target). */
     int (*suits)(const VviFormat *from, const VviFormat *target, unsigned missing);
 } VviConverter;
@@ -116,8 +126,8 @@ int vvi_chain_set_depth(VviChain *chain, int depth);
    before the first picture. */
 void vvi_chain_set_window(VviChain *chain, double seconds);
 double vvi_chain_window(const VviChain *chain);
-/* Seconds of pictures the end of the chain holds back; 0 when nothing can go
-   beyond black and white */
+/* Seconds of pictures held back, by the steps that say so in out->delay, and by the end of
+   the chain when something can go beyond black and white */
 double vvi_chain_delay(const VviChain *chain);
 
 /* Takes the contents of a picture, which must have the format given to open */

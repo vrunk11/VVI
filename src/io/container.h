@@ -20,4 +20,10 @@ int vvi_codec_is_lossless(enum AVCodecID codec);
 /* Does it hold this codec, so that it can be read back? */
 int vvi_container_fits(const AVOutputFormat *container, enum AVCodecID codec);
 
+int vvi_interlaced(enum AVFieldOrder order);
+/* Can the container say that pictures are made of two woven fields? */
+int vvi_container_says_fields(const AVOutputFormat *container);
+/* Does a video that is copied say it on its own? */
+int vvi_codec_says_fields(enum AVCodecID codec);
+
 #endif

@@ -29,6 +29,23 @@ static double wave(double x, double y)
     return 128 + 50 * sin(x * 0.12) + 50 * cos(y * 0.09);
 }
 
+/* Two fields taken at different times: what moved is elsewhere in the second. `step` is the
+   distance between lines of chroma, in the luma lines of a field. */
+static double woven(double x, int y, int step)
+{
+    const int field = y % 2;
+    /* in 4:2:0, a quarter and three quarters of the way between two of them */
+    const double line = step * (y / 2) + (step == 1 ? 0 : field ? 0.75 : 0.25);
+
+    return wave(x + 25 * field, 2 * line + field);
+}
+
+static int woven_sample(int depth, int component, int x, int y)
+{
+    return component ? (int)lrint(woven(across_start + x * across_step, y, down_step) *
+                                  (1 << (depth - 8))) : 0;
+}
+
 /* 16 bits, so that rounding does not hide errors */
 static int sample(int depth, int component, int x, int y)
 {
@@ -62,7 +79,7 @@ static int nothing(void *state, VviPicture *picture, VviNext *next)
     return vvi_next(next, picture);
 }
 
-static const VviStepType idle = { "idle", 0, NULL, nothing, NULL, NULL };
+static const VviStepType idle = { "idle", 0, NULL, nothing, NULL, NULL, 0 };
 static int with_step;
 
 static int keep(void *context, const VviFormat *format, AVFrame *picture)
@@ -146,6 +163,33 @@ static int check_place(enum AVPixelFormat from, enum AVPixelFormat to, int bits,
     return 0;
 }
 
+/* Each field is a picture of half the height, whose lines are put back in their place */
+static int check_fields(enum AVPixelFormat from, enum AVPixelFormat to)
+{
+    const AVPixFmtDescriptor *a = av_pix_fmt_desc_get(from), *b = av_pix_fmt_desc_get(to);
+    AVFrame *source, *made;
+    double worst = 0;
+
+    across_start = 0;
+    across_step = 1 << a->log2_chroma_w;
+    down_step = 1 << a->log2_chroma_h;
+    CHECK(source = frame_new(from, SIZE, SIZE, woven_sample));
+    source->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
+    CHECK(made = convert(source, to, 0, AVCHROMA_LOC_LEFT, AVCHROMA_LOC_LEFT));
+    CHECK(made->flags & AV_FRAME_FLAG_INTERLACED);
+    across_step = 1 << b->log2_chroma_w;
+    down_step = 1 << b->log2_chroma_h;
+    for (int y = 2 * EDGE / down_step; y < sample_height(made, 1) - 2 * EDGE / down_step; y++)
+        for (int x = EDGE; x < sample_width(made, 1) - EDGE / 2; x++)
+            worst = FFMAX(worst, fabs(sample_get(made, 1, x, y) / 256.0 -
+                                      woven(x * across_step, y, down_step)));
+    av_frame_free(&made);
+    if (worst > 0.5)
+        fprintf(stderr, "%s to %s, interlaced: %.3f away\n", a->name, b->name, worst);
+    CHECK(worst <= 0.5);
+    return 0;
+}
+
 static int check_places(void)
 {
     const enum AVChromaLocation left = AVCHROMA_LOC_LEFT, middle = AVCHROMA_LOC_CENTER;
@@ -171,6 +215,10 @@ int main(void)
 
     settings = &flat;
     CHECK(check_places() == 0);
+    CHECK(check_fields(AV_PIX_FMT_YUV420P16, AV_PIX_FMT_YUV422P16) == 0);
+    CHECK(check_fields(AV_PIX_FMT_YUV420P16, AV_PIX_FMT_YUV444P16) == 0);
+    CHECK(check_fields(AV_PIX_FMT_YUV422P16, AV_PIX_FMT_YUV420P16) == 0);
+    CHECK(check_fields(AV_PIX_FMT_YUV444P16, AV_PIX_FMT_YUV420P16) == 0);
     settings = NULL;
     CHECK(check_places() == 0);
     /* the same after a step, which gives pictures of the depth of the output */

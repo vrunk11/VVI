@@ -41,4 +41,7 @@ VviFallback vvi_fallback(const VviOptions *options, const VviProblem *problem);
 /* An encoder only takes something worse than the source: is the conversion accepted? */
 int vvi_accepts_conversion(const VviOptions *options, const char *problem);
 
+/* Something would be lost that Matroska holds: does the output become one? */
+int vvi_accepts_mkv(const VviOptions *options, const char *problem);
+
 #endif

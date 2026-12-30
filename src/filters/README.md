@@ -44,4 +44,11 @@ Rules:
   - announce the new rate in `out->frame_rate`, and set `out->variable_rate` when pictures no
     longer follow each other at it. This is what the file says, never what places the pictures;
   - each picture starts after the one before; the program stops and names a step that breaks this.
+- Interlaced pictures come apart, field by field, as pictures of half the height, each kind with a
+  state of its own; `in->field` tells which. The chain weaves them again. A step has nothing to do
+  about it but to send as many pictures for one field as for the other. `open` can be called again
+  on the way, when the source goes from interlaced to not: `settings` must still exist.
+- A deinterlacer sets `woven` in its `VviStepType`: it gets the pictures whole, clears
+  `AV_FRAME_FLAG_INTERLACED` on those it sends, and sets `out->field_order` to
+  `AV_FIELD_PROGRESSIVE`. The steps after it get whole pictures.
 - A step that holds pictures back sends them in `finish`.

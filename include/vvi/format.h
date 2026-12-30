@@ -33,6 +33,9 @@ typedef struct VviColor {
 #define VVI_TICKS 720000
 #define VVI_TIME_BASE ((AVRational){ 1, VVI_TICKS })
 
+/* What the pictures given to a step are: whole ones, or one field of interlaced ones */
+enum VviField { VVI_WHOLE, VVI_TOP, VVI_BOTTOM };
+
 /* What belongs to a single picture (timestamp, duration, interlacing flags)
    travels in its AVFrame. */
 typedef struct VviFormat {
@@ -42,12 +45,14 @@ typedef struct VviFormat {
     enum AVPixelFormat pixels;
     int bits;                  /* size of the samples inside the chain, 32 or 64 */
     int overflow;              /* samples may be darker than black or brighter than white */
+    double delay;           /* seconds of pictures that the steps so far hold back */
     AVRational frame_rate;     /* what is said of the pictures, for the encoder and for
                                   screens; only their timestamps place them. 0/1:
                                   unknown */
     int variable_rate;         /* the pictures do not all follow each other at it */
     AVRational sample_aspect;  /* shape of a pixel, 0/1 when unknown */
     enum AVFieldOrder field_order;
+    enum VviField field;
     VviColor color;
 } VviFormat;
 

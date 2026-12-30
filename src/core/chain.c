@@ -15,17 +15,29 @@
 #include "vvi/chain.h"
 #include "chroma.h"
 #include "convert.h"
+#include "fields.h"
 #include "pack.h"
 #include "window.h"
+
+/* A step at work on whole pictures, or on one of the two fields */
+typedef struct Run {
+    void *state;
+    VviFormat input;    /* of the pictures it receives */
+    VviFormat output;
+    int64_t last_pts;   /* of the last one */
+    int opened;
+    int busy;           /* it may hold pictures */
+} Run;
+
+#define RUNS 3          /* one for each VviField */
 
 typedef struct Step {
     const VviStepType *type;
     const void *settings;
-    void *state;
-    VviFormat input;    /* of the pictures it receives */
-    int64_t last_pts;   /* of the last one */
-    int opened;
+    Run runs[RUNS];
+    VviWeaver *weaver;  /* before a step that takes them woven */
 } Step;
+
 
 struct VviChain {
     Step *steps;
@@ -44,6 +56,7 @@ struct VviChain {
     int has_chroma_settings;
     int bits;                       /* asked for, or 0 */
     int64_t last_pts;   /* of the last of them */
+    VviWeaver *weaver;  /* before the output, where fields are always woven */
     enum AVPixelFormat source;
     int opened;
     int untouched;      /* nothing to do: the pictures go straight through */
@@ -57,6 +70,7 @@ struct VviChain {
 struct VviNext {
     VviChain *chain;
     int index;          /* step the pictures go to; count: the receiver */
+    enum VviField field;
 };
 
 VviChain *vvi_chain_new(VviReceiver receiver, void *context)
@@ -70,17 +84,24 @@ VviChain *vvi_chain_new(VviReceiver receiver, void *context)
     return chain;
 }
 
+static void close_run(const VviStepType *type, Run *run)
+{
+    if (run->opened && type->close)
+        type->close(run->state);
+    av_freep(&run->state);
+    run->opened = run->busy = 0;
+}
+
 void vvi_chain_free(VviChain *chain)
 {
     if (!chain)
         return;
     for (int i = 0; i < chain->count; i++) {
-        Step *step = &chain->steps[i];
-
-        if (step->opened && step->type->close)
-            step->type->close(step->state);
-        av_free(step->state);
+        for (int field = 0; field < RUNS; field++)
+            close_run(chain->steps[i].type, &chain->steps[i].runs[field]);
+        vvi_weaver_free(chain->steps[i].weaver);
     }
+    vvi_weaver_free(chain->weaver);
     av_free(chain->steps);
     av_free(chain->converters);
     vvi_chroma_free(chain->chroma);
@@ -97,9 +118,6 @@ int vvi_chain_add(VviChain *chain, const VviStepType *type, const void *settings
     if (!steps)
         return AVERROR(ENOMEM);
     chain->steps = steps;
-    step.state = av_mallocz(type->state_size ? type->state_size : 1);
-    if (!step.state)
-        return AVERROR(ENOMEM);
     steps[chain->count++] = step;
     return 0;
 }
@@ -140,19 +158,46 @@ int vvi_chain_is_empty(const VviChain *chain)
 }
 
 /* Opens a step for pictures of this format, which becomes the one it sends */
-static int open_step(VviChain *chain, Step *step, VviFormat *format)
+static int open_run(VviChain *chain, Step *step, VviFormat *format)
 {
+    Run *run = &step->runs[format->field];
+    const VviFormat *target = chain->has_target ? &chain->target : &run->input;
+    VviFormat half;
     int ret = 0;
 
-    step->input = *format;
-    step->last_pts = AV_NOPTS_VALUE;
-    step->opened = 1;
+    run->state = av_mallocz(step->type->state_size ? step->type->state_size : 1);
+    if (!run->state)
+        return AVERROR(ENOMEM);
+    run->input = *format;
+    run->last_pts = AV_NOPTS_VALUE;
+    run->opened = 1;
+    if (chain->has_target && format->field != VVI_WHOLE) {
+        half = vvi_field_format(target, format->field);
+        target = &half;
+    }
     if (step->type->open)
-        ret = step->type->open(step->state, step->settings, &step->input,
-                               chain->has_target ? &chain->target : &step->input, format);
-    format->bits = step->input.bits;
+        ret = step->type->open(run->state, step->settings, &run->input, target, format);
+    format->bits = run->input.bits;
+    format->field = run->input.field;
+    run->output = *format;
     if (ret < 0)
         fprintf(stderr, "vvi: cannot start the step %s\n", step->type->name);
+    return ret;
+}
+
+/* The same for one field, once the step is open for whole pictures */
+static int open_field(VviChain *chain, Step *step, enum VviField field)
+{
+    const VviFormat wanted = vvi_field_format(&step->runs[VVI_WHOLE].output, field);
+    VviFormat format = vvi_field_format(&step->runs[VVI_WHOLE].input, field);
+    const int ret = open_run(chain, step, &format);
+
+    if (ret >= 0 && (format.width != wanted.width || format.height != wanted.height ||
+                     format.pixels != wanted.pixels)) {
+        fprintf(stderr, "vvi: the step %s does not make the same pictures of a field as of a "
+                "whole one\n", step->type->name);
+        return AVERROR_BUG;
+    }
     return ret;
 }
 
@@ -169,7 +214,7 @@ static int open_converters(VviChain *chain, VviFormat *format)
             !converter->suits(format, &chain->target, missing))
             continue;
         if ((ret = vvi_chain_add(chain, converter->type, converter->settings)) < 0 ||
-            (ret = open_step(chain, &chain->steps[chain->count - 1], format)) < 0)
+            (ret = open_run(chain, &chain->steps[chain->count - 1], format)) < 0)
             return ret;
     }
     return 0;
@@ -212,7 +257,8 @@ static int reach_target(VviChain *chain)
     if (output->pixels == chain->target.pixels && !vvi_differences(output, &chain->target))
         return 0;
     if (chroma)
-        return vvi_chroma_new(&chain->chroma, output, &chain->delivered, chain->bits,
+        return vvi_chroma_new(&chain->chroma, output, &chain->delivered,
+                              chain->bits == 64 ? 64 : 0,
                               chain->has_chroma_settings ? &chain->chroma_settings : NULL);
     if (!vvi_convertible(output->pixels, chain->target.pixels)) {
         fprintf(stderr, "vvi: nothing here converts %s to %s\n",
@@ -245,7 +291,7 @@ int vvi_chain_open(VviChain *chain, const VviFormat *input, int bits)
     }
 
     for (int i = 0; ret >= 0 && i < chain->count; i++)
-        ret = open_step(chain, &chain->steps[i], &format);
+        ret = open_run(chain, &chain->steps[i], &format);
     if (ret < 0 || (ret = open_converters(chain, &format)) < 0)
         return ret;
 
@@ -304,7 +350,7 @@ double vvi_chain_window(const VviChain *chain)
 
 double vvi_chain_delay(const VviChain *chain)
 {
-    return chain->output.overflow ? chain->seconds / 2 : 0;
+    return chain->output.delay + (chain->output.overflow ? chain->seconds / 2 : 0);
 }
 
 /* Does the picture have the size and the planes of this format? */
@@ -385,15 +431,108 @@ static int leave(VviChain *chain, VviPicture *picture)
     return ret < 0 ? ret : write_ready(chain, 0);
 }
 
+/* The step is over with these pictures: it sends those it holds, and starts anew when others
+   come. They leave in order before a picture that goes to another run. */
+static int empty_run(VviChain *chain, int index, enum VviField field)
+{
+    Step *step = &chain->steps[index];
+    Run *run = &step->runs[field];
+    VviNext after = { chain, index + 1, field };
+    int ret = 0;
+
+    if (run->busy && step->type->finish) {
+        ret = step->type->finish(run->state, &after);
+        close_run(step->type, run);
+    }
+    run->busy = 0;
+    return ret;
+}
+
+/* Gives a picture to a step. Takes it. */
+static int run_step(VviChain *chain, int index, enum VviField field, VviPicture *picture)
+{
+    Run *run = &chain->steps[index].runs[field];
+    const VviStepType *type = chain->steps[index].type;
+    VviNext after = { chain, index + 1, field };
+    int ret = 0;
+
+    for (int i = 0; ret >= 0 && i < RUNS; i++)
+        if ((i == VVI_WHOLE) != (field == VVI_WHOLE))
+            ret = empty_run(chain, index, (enum VviField)i);
+    if (ret >= 0 && !run->opened && field != VVI_WHOLE) {
+        ret = open_field(chain, &chain->steps[index], field);
+    } else if (ret >= 0 && !run->opened) {
+        VviFormat format = run->input;
+
+        ret = open_run(chain, &chain->steps[index], &format);
+    }
+    if (ret < 0) {
+        vvi_picture_free(picture);
+        return ret;
+    }
+    run->busy = 1;
+    return type->process(run->state, picture, &after);
+}
+
+/* Takes the fields apart for a step. Takes the picture. */
+static int run_fields(VviChain *chain, int index, VviPicture *picture)
+{
+    const VviFormat *whole = &chain->steps[index].runs[VVI_WHOLE].input;
+    int ret = 0;
+
+    for (int field = VVI_TOP; ret >= 0 && field <= VVI_BOTTOM; field++) {
+        const VviFormat format = vvi_field_format(whole, (enum VviField)field);
+        VviPicture *half = vvi_field_take(picture, &format);
+
+        ret = half ? run_step(chain, index, (enum VviField)field, half) : AVERROR(ENOMEM);
+    }
+    vvi_picture_free(picture);
+    return ret;
+}
+
+/* Sends a whole picture to a step or out of the chain. Takes it. */
+static int send_whole(VviChain *chain, int index, VviPicture *picture)
+{
+    if (index == chain->count)
+        return leave(chain, picture);
+    if ((picture->info->flags & AV_FRAME_FLAG_INTERLACED) && !chain->steps[index].type->woven)
+        return run_fields(chain, index, picture);
+    return run_step(chain, index, VVI_WHOLE, picture);
+}
+
+/* Fields stay apart from a step to the next, until one wants them woven. Takes the picture. */
+static int send_field(VviChain *chain, int index, enum VviField field, VviPicture *picture)
+{
+    const int last = index == chain->count;
+    VviWeaver **weaver = last ? &chain->weaver : &chain->steps[index].weaver;
+    VviPicture *whole;
+    int ret;
+
+    if (!last && !chain->steps[index].type->woven)
+        return run_step(chain, index, field, picture);
+    if (!*weaver && !(*weaver = vvi_weaver_new())) {
+        vvi_picture_free(picture);
+        return AVERROR(ENOMEM);
+    }
+    ret = vvi_weaver_push(*weaver, field, picture, last ? &chain->output :
+                          &chain->steps[index].runs[VVI_WHOLE].input, &whole);
+    return ret < 0 || !whole ? ret : send_whole(chain, index, whole);
+}
+
 int vvi_next(VviNext *next, VviPicture *picture)
 {
     VviChain *chain = next->chain;
-    int last = next->index == chain->count;
-    const VviFormat *format = last ? &chain->output : &chain->steps[next->index].input;
-    int64_t *before = last ? &chain->last_pts : &chain->steps[next->index].last_pts;
+    const enum VviField field = next->field;
+    const int last = next->index == chain->count;
+    const VviFormat *whole = last ? &chain->output :
+                                    &chain->steps[next->index].runs[VVI_WHOLE].input;
+    const VviFormat format = field == VVI_WHOLE ? *whole : vvi_field_format(whole, field);
+    /* of the step that sends, for each of its runs */
+    int64_t *before = next->index ? &chain->steps[next->index - 1].runs[field].last_pts :
+                                    &chain->last_pts;
     const int64_t pts = picture->info->pts;
 
-    if (!matches(picture, format)) {
+    if (!matches(picture, &format)) {
         fprintf(stderr, "vvi: the step %s sent a picture of another format than announced\n",
                 chain->steps[next->index - 1].type->name);
         vvi_picture_free(picture);
@@ -406,21 +545,17 @@ int vvi_next(VviNext *next, VviPicture *picture)
         return AVERROR_BUG;
     }
     *before = pts;
-    vvi_color_apply(&format->color, picture->info);
-    if (!last) {
-        const Step *step = &chain->steps[next->index];
-        VviNext after = { chain, next->index + 1 };
-
-        return step->type->process(step->state, picture, &after);
-    }
-    return leave(chain, picture);
+    vvi_color_apply(&format.color, picture->info);
+    return field == VVI_WHOLE ? send_whole(chain, next->index, picture) :
+                                send_field(chain, next->index, field, picture);
 }
 
 int vvi_chain_push(VviChain *chain, AVFrame *frame)
 {
     /* without a step, only the depth of the output differs from the input's */
-    const VviFormat *format = chain->count ? &chain->steps[0].input : &chain->output;
-    VviNext first = { chain, 0 };
+    const VviFormat *format = chain->count ? &chain->steps[0].runs[VVI_WHOLE].input :
+                                             &chain->output;
+    VviNext first = { chain, 0, VVI_WHOLE };
     VviPicture *picture;
 
     if (chain->untouched) {
@@ -437,12 +572,18 @@ int vvi_chain_push(VviChain *chain, AVFrame *frame)
 int vvi_chain_finish(VviChain *chain)
 {
     for (int i = 0; i < chain->count; i++) {
-        const Step *step = &chain->steps[i];
-        VviNext after = { chain, i + 1 };
-        int ret = step->type->finish ? step->type->finish(step->state, &after) : 0;
+        int ret = 0;
 
+        for (int field = 0; ret >= 0 && field < RUNS; field++)
+            ret = empty_run(chain, i, (enum VviField)field);
         if (ret < 0)
             return ret;
+        if (vvi_weaver_waits(i + 1 < chain->count ? chain->steps[i + 1].weaver :
+                                                    chain->weaver)) {
+            fprintf(stderr, "vvi: the step %s did not send as many pictures for both fields\n",
+                    chain->steps[i].type->name);
+            return AVERROR_BUG;
+        }
     }
     return chain->window ? write_ready(chain, 1) : 0;
 }

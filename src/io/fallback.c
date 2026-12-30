@@ -148,16 +148,28 @@ VviFallback vvi_fallback(const VviOptions *options, const VviProblem *problem)
     return VVI_STOP;
 }
 
-int vvi_accepts_conversion(const VviOptions *options, const char *problem)
+/* Is this the answer to a problem that has only one, besides stopping? */
+static int accepts(const VviOptions *options, const char *problem, VviFallback only,
+                   const char *text)
 {
-    static const char *const choices[] = { "stop", "convert, with some loss" };
+    const char *const choices[] = { "stop", text };
 
-    if (options->fallback && find(options->fallback) == VVI_CONVERT) {
-        fprintf(stderr, "vvi: %s: %s\n", problem, choices[1]);
+    if (options->fallback && find(options->fallback) == (int)only) {
+        fprintf(stderr, "vvi: %s: %s\n", problem, text);
         return 1;
     }
     if (!options->fallback && options->ask)
         return options->ask(options->ask_context, problem, choices, 2) == 1;
-    fprintf(stderr, "vvi: %s\nvvi: -fallback convert would %s\n", problem, choices[1]);
+    fprintf(stderr, "vvi: %s\nvvi: -fallback %s would %s\n", problem, names[only], text);
     return 0;
+}
+
+int vvi_accepts_conversion(const VviOptions *options, const char *problem)
+{
+    return accepts(options, problem, VVI_CONVERT, "convert, with some loss");
+}
+
+int vvi_accepts_mkv(const VviOptions *options, const char *problem)
+{
+    return accepts(options, problem, VVI_MKV, "switch to mkv, which can");
 }
