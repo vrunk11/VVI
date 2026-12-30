@@ -26,10 +26,6 @@ typedef struct VviEncoder {
    codec of the source, or else a better one, that fits in the container. */
 int vvi_encoder_open(VviEncoder *encoder, const VviOptions *options, const VviFormat *format,
                      enum AVCodecID source, const AVOutputFormat *container);
-/* The encoder that loses nothing of these pixels in this container, that of the source if
-   it is one, to be opened with options->lossless; NULL if there is none */
-const char *vvi_encoder_lossless(enum AVPixelFormat pixels, enum AVCodecID source,
-                                 const AVOutputFormat *container);
 /* The one that loses the least when some loss is accepted, with this for options->crf */
 #define VVI_CRF_HIGHEST "1"
 const char *vvi_encoder_lossy(enum AVPixelFormat pixels, enum AVCodecID source,
@@ -43,8 +39,9 @@ typedef struct VviEncoderChoice {
     VviMatch match;
 } VviEncoderChoice;
 
-/* The encoder of the options, or else the first that keeps these pixels, or else the one
-   that has the closest better format, or else the least bad */
+/* The encoder of the options. Without one: the first that keeps these pixels, or else the one
+   that has the closest better format, or else the least bad. With options->lossless, only among
+   those that lose nothing of what they get. */
 VviEncoderChoice vvi_encoder_choose(const VviOptions *options, enum AVPixelFormat pixels,
                                     enum AVCodecID source, const AVOutputFormat *container);
 void vvi_encoder_close(VviEncoder *encoder);

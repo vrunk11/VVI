@@ -139,9 +139,22 @@ transcode(0 "copied" ${woven}.mkv ${woven}.c.mkv -y)
 # HDR10 of an SDR source: 10 bits, in HEVC; not of an HDR one, nor quietly in 8 bits
 set(hdr ${WORK}/transcode-hdr)
 transcode(0 "with libx265" ${input} ${hdr}.mkv -y -hdr -preset ultrafast)
+# without loss, unless a quality is asked for
+transcode(0 "with rawvideo" ${input} ${hdr}.b.mkv -y -hdr)
+transcode(0 "with ffv1" ${second}.b.mkv ${hdr}.b.mkv -y -hdr)
+transcode(0 "with libx265" ${input} ${hdr}.b.ts -y -hdr)
+transcode(0 "with libx265" ${input} ${hdr}.b.mkv -y -hdr -crf 30)
+transcode(0 "with ffv1" ${second}.b.mkv ${hdr}.b.mkv -y -depth 10)
+transcode(1 "cannot be kept whole" ${input} ${hdr}.b.webm -y -hdr)
 transcode(1 "HDR already" ${hdr}.mkv ${hdr}.b.mkv -y -hdr)
-# and back; an SDR source is refused
-transcode(0 "with ffv1" ${hdr}.mkv ${hdr}.b.mkv -y -sdr -c:v ffv1)
+# and back; an SDR source is refused. 12 bits become 14, which HEVC does not have
+transcode(0 "with ffv1" ${hdr}.mkv ${hdr}.b.mkv -y -sdr)
+transcode(0 "with libx265" ${input} ${hdr}.12.mkv -y -hdr -depth 12 -c:v libx265 -preset ultrafast)
+transcode(0 "with ffv1" ${hdr}.12.mkv ${hdr}.b.mkv -y -sdr)
+transcode(1 "does not take 4:2:0, 14 bits.*-fallback convert" ${hdr}.12.mkv ${hdr}.b.mkv -y -sdr
+          -c:v libx265)
+transcode(1 "does not take 4:2:0, 14 bits.*-fallback mkv" ${hdr}.12.mkv ${hdr}.b.ts -y -sdr)
+transcode(0 "written to ${hdr}.b.mkv with ffv1" ${hdr}.12.mkv ${hdr}.b.ts -y -sdr -fallback mkv)
 transcode(1 "does not say that it is in HDR" ${input} ${hdr}.b.mkv -y -sdr)
 transcode(0 "warning: HDR in 8 bits" ${input} ${hdr}.b.mkv -y -hdr -depth 8 -c:v libx264)
 transcode(0 "with libx264" ${input} ${hdr}.b.mp4 -y -hdr -white 200 -gamut source -c:v libx264)

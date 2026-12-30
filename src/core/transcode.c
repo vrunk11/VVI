@@ -80,7 +80,7 @@ static int write_picture(void *context, const VviFormat *format, AVFrame *pictur
 #define HDR_WHITE 400
 /* SDR takes more to hold as many levels, and highlights are pressed in it */
 #define SDR_MORE_BITS 2
-#define SDR_MOST_BITS 12
+#define MOST_BITS 16
 /* ITU-R BT.2408: the light of white paper in HDR */
 #define SDR_WHITE 203
 
@@ -118,25 +118,16 @@ static enum AVPixelFormat deeper(enum AVPixelFormat source, int depth)
                                  depth);
 }
 
-/* What -hdr and -sdr need when no depth is asked for, or as much of it as the encoder has */
-static enum AVPixelFormat pixels_for_light(const Job *job, enum AVPixelFormat source)
+/* The bits that -hdr and -sdr need when no depth is asked for, or the fewest more that exist */
+static enum AVPixelFormat pixels_for_light(const VviOptions *options, enum AVPixelFormat source)
 {
     const int own = vvi_pixels_depth(source);
-    const int least = job->options.hdr ? FFMAX(own, HDR_DEPTH) : own;
-    const int most = job->options.hdr ? least :
-                     FFMAX(own, FFMIN(own + SDR_MORE_BITS, SDR_MOST_BITS));
+    enum AVPixelFormat pixels = AV_PIX_FMT_NONE;
 
-    for (int depth = most; depth > least; depth--) {
-        const enum AVPixelFormat pixels = deeper(source, depth);
-
-        if (pixels != AV_PIX_FMT_NONE) {
-            const VviEncoderChoice choice = vvi_output_choose(&job->output, pixels);
-
-            if (!choice.codec || !choice.match.loss)
-                return pixels;
-        }
-    }
-    return least == own ? source : deeper(source, least);
+    for (int depth = options->hdr ? FFMAX(own, HDR_DEPTH) : FFMIN(own + SDR_MORE_BITS, MOST_BITS);
+         pixels == AV_PIX_FMT_NONE && depth <= MOST_BITS; depth++)
+        pixels = deeper(source, depth);
+    return pixels == AV_PIX_FMT_NONE ? source : pixels;
 }
 
 /* The steps the options ask for, see src/filters */
@@ -170,7 +161,7 @@ static int choose_pixels(Job *job, enum AVPixelFormat source)
     const int depth = job->options.depth;
     const enum AVPixelFormat wanted =
         depth ? vvi_pixels_with_depth(source, depth) :
-        job->options.hdr || job->options.sdr ? pixels_for_light(job, source) : source;
+        job->options.hdr || job->options.sdr ? pixels_for_light(&job->options, source) : source;
     char from[64], to[64], problem[240];
     VviEncoderChoice choice;
 
@@ -190,6 +181,9 @@ static int choose_pixels(Job *job, enum AVPixelFormat source)
     if (choice.match.loss) {
         snprintf(problem, sizeof(problem), "%s does not take %s, the closest it takes is %s",
                  choice.codec->name, from, to);
+        /* no codec was asked for: it is the container that has none, and Matroska has one */
+        if (job->options.lossless && strcmp(job->output.format->oformat->name, "matroska"))
+            return vvi_accepts_mkv(&job->options, problem) ? VVI_ERROR_USE_MKV : AVERROR(EINVAL);
         if (!job->accepts_conversion && !vvi_accepts_conversion(&job->options, problem))
             return AVERROR(EINVAL);
         job->accepts_conversion = 1;
@@ -299,6 +293,8 @@ static int process(Job *job, AVFrame *picture)
     if (!job->chain_opened) {
         job->format = vvi_input_format(&job->input, picture);
         ret = open_chain(job);
+        if (ret == VVI_ERROR_USE_MKV)
+            return ret;
         if (ret < 0)
             return report("cannot process", job->options.input, ret);
         /* an unknown one is reported when it is opened */
@@ -435,22 +431,23 @@ static int set_cadence(Job *job)
     return 0;
 }
 
-/* The video cannot be written as it is: it is encoded without loss, and the user only has
-   to choose when this container has nothing for that */
-static int encode_unchanged(Job *job)
+/* The video cannot be written as it is, or a step changes it: it is encoded without loss, and
+   the user only has to choose when this container has nothing for that */
+static int encode_whole(Job *job)
 {
     VviOptions *options = &job->options;
     const AVOutputFormat *container = job->output.format->oformat;
     const enum AVPixelFormat pixels = job->input.decoder->pix_fmt;
     const enum AVCodecID source = job->input.decoder->codec_id;
-    const char *lossless = vvi_encoder_lossless(pixels, source, container);
     VviProblem problem = { .container = container->name };
+    VviEncoderChoice choice;
 
-    options->crf = NULL;
-    options->lossless = lossless != NULL;
-    options->video_codec = lossless;
-    if (lossless)
+    options->video_codec = options->crf = NULL;
+    options->lossless = 1;
+    choice = vvi_encoder_choose(options, pixels, source, container);
+    if (choice.codec && !choice.match.loss)
         return 0;
+    options->lossless = 0;
     options->video_codec = problem.lossy = vvi_encoder_lossy(pixels, source, container);
     snprintf(problem.track, sizeof(problem.track), "the video (%s)", avcodec_get_name(source));
     switch (vvi_fallback(options, &problem)) {
@@ -465,33 +462,33 @@ static int encode_unchanged(Job *job)
     }
 }
 
-/* Pictures that nothing changes keep the video of the source, with new times at most.
-   Where the container cannot take it, they are encoded without loss. */
+/* The video is copied when nothing changes its pictures and the container takes it, else encoded
+   without loss, unless an option asks for a codec or for a quality */
 static int choose_video(Job *job)
 {
     VviOptions *options = &job->options;
     const AVOutputFormat *container = job->output.format->oformat;
-    const int asked = options->video_codec && !strcmp(options->video_codec, "copy");
-    const AVCodec *encoder = options->video_codec && !asked ?
+    const int copy = options->video_codec && !strcmp(options->video_codec, "copy");
+    const AVCodec *encoder = options->video_codec && !copy ?
                              avcodec_find_encoder_by_name(options->video_codec) : NULL;
-    int ret;
+    const int changed = options->depth || !vvi_chain_is_empty(job->chain);
+    int asked, ret;
 
-    /* what the container cannot hold is written in the way that loses nothing */
     if (encoder && !vvi_container_fits(container, encoder->id)) {
         fprintf(stderr, "vvi: warning: %s cannot hold %s, the video is kept without loss "
                 "instead\n", container->name, encoder->name);
-        if (options->crf || options->preset || options->depth || !vvi_chain_is_empty(job->chain))
-            return encode_unchanged(job);
-        options->video_codec = NULL;
+        options->video_codec = options->crf = options->preset = NULL;
     }
-    if (options->crf || options->preset || options->depth ||
-        (options->video_codec && !asked) || !vvi_chain_is_empty(job->chain)) {
-        if (!asked)
-            return 0;
+    asked = options->crf || options->preset || (options->video_codec && !copy);
+    if (copy && (asked || changed)) {
         fputs("vvi: -c:v copy leaves the pictures as they are, the other options change them\n",
               stderr);
         return AVERROR(EINVAL);
     }
+    if (asked)
+        return 0;
+    if (changed)
+        return encode_whole(job);
     if (vvi_output_can_copy_video(&job->output)) {
         const enum AVCodecID codec = job->input.decoder->codec_id;
 
@@ -505,10 +502,10 @@ static int choose_video(Job *job)
         job->copies_video = 1;
         return 0;
     }
-    if (asked)
+    if (copy)
         fprintf(stderr, "vvi: warning: %s cannot hold the video as it is, it is encoded again\n",
                 container->name);
-    return encode_unchanged(job);
+    return encode_whole(job);
 }
 
 /* The output may not be the input, and an existing one is only replaced on demand */

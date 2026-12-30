@@ -16,8 +16,8 @@ typedef struct VviOptions {
     const char *container;    /* "mp4", "mov"...; NULL: as the name of the output
                                  says, or else Matroska */
     const char *video_codec;  /* encoder name, or "copy"; NULL: copied when nothing changes
-                                 the pictures, or lossless where it cannot be; with crf,
-                                 preset or depth, an encoder like the source */
+                                 the pictures, else a lossless one; with crf or preset,
+                                 an encoder like the source */
     const char *audio_codec;  /* "copy", or "flac", "alac", "ac3", "aac" to encode it again;
                                  NULL: copied, or encoded without loss where a copy
                                  cannot follow the cadence */
@@ -29,7 +29,7 @@ typedef struct VviOptions {
     int depth;                /* of the output; 0: like the source, or the fewest
                                  more that keep what goes beyond black and white */
     int hdr;                  /* makes HDR10 of an SDR source, in 10 bits at least */
-    int sdr;                  /* makes SDR of an HDR source, with 2 more bits, up to 12 */
+    int sdr;                  /* makes SDR of an HDR source, with 2 more bits, up to 16 */
     int white;                /* with either: light of the SDR white, in cd/m2; 0: 400 with
                                  hdr, 203 with sdr */
     const char *gamut;        /* with hdr: what the colours are taken for, "source" (as they

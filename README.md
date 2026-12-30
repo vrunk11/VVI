@@ -21,8 +21,8 @@ HDR10+ and Dolby Vision metadata is not written yet.
 the colours of SDR to those they have, but show HDR as it is written, which looks dull: the stretch
 is written in the file. `-gamut` says how far: `source` is faithful, `p3` is the default, `bt2020`
 is the most. `-white` is the brightness of white, in nits: 400 by default. Highlights are not
-raised above it. The output has 10 bits at least, in HEVC unless `-c:v` says otherwise. A source
-already in HDR is refused.
+raised above it. The output has 10 bits at least. Televisions play it in HEVC: `-crf 18` gives
+that. A source already in HDR is refused.
 
 `-sdr` does the opposite, for PQ and HLG sources: BT.709 as all SDR is written, so that a
 television stretches its colours as usual. Where colours are more saturated than BT.709 can hold,
@@ -30,7 +30,7 @@ the most saturated ones are pressed, just enough for all to fit: as with oversho
 for the whole picture, and it comes and goes slowly, over 2 seconds at most (`-window` makes it
 shorter). Other pictures keep all their saturation. `-white` is the light of the source that the
 SDR white stands for, 203 nits by default: highlights are pressed under it. More keeps more of
-them, and is darker. The output has 2 more bits than the source, up to 12, when the encoder can.
+them, and is darker. The output has 2 more bits than the source, up to 16.
 Many televisions cannot read HEVC in 12 bits: `-depth 10` is for them. Dynamic metadata (HDR10+,
 Dolby Vision) is not used.
 
@@ -80,7 +80,9 @@ may not read it, encode what can be kept, or encode at the highest rate. If the 
 hold the original that you keep, it then asks whether to switch to mkv, which can.
 `-fallback` gives the answer beforehand; without it, vvi stops when it runs in a script. A combination
 that none of this foresees ends with an error, and no file.
-`-crf`, `-preset`, `-depth`, `-c:v` and `-c:a` ask for an encoding.
+Pictures that are processed, or get another `-depth`, are encoded without loss too, in the first of
+these that has the depth: 14 bits are never cut to the 12 of HEVC without asking. The files are
+large: `-crf`, `-preset` or `-c:v` ask for an ordinary encoding, and `-c:a` for one of the sound.
 
 Compressed sound that was moved has one millisecond per second to make up for: VLC and ffplay do it,
 Firefox clicks or drifts, and `-c:a flac` is for it and for any other player that stumbles.

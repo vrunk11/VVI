@@ -152,29 +152,10 @@ static void consider(VviEncoderChoice *best, const AVCodec *codec, enum AVPixelF
         *best = (VviEncoderChoice){ codec, match };
 }
 
-VviEncoderChoice vvi_encoder_choose(const VviOptions *options, enum AVPixelFormat pixels,
-                                    enum AVCodecID source, const AVOutputFormat *container)
-{
-    VviEncoderChoice best = { 0 };
-    const AVCodec *codec;
-
-    if (options->video_codec) {
-        consider(&best, avcodec_find_encoder_by_name(options->video_codec), pixels);
-        return best;
-    }
-    /* a lossless source stays in its own codec: v210 gives v210 */
-    if (vvi_codec_is_lossless(source) && (codec = avcodec_find_encoder(source)))
-        consider(&best, usable(codec->name, options, container), pixels);
-    for (size_t i = 0; i < COUNT(similar); i++)
-        if (similar[i].source == source)
-            consider(&best, usable(similar[i].name, options, container), pixels);
-    for (size_t i = 0; i < COUNT(better); i++)
-        consider(&best, usable(better[i], options, container), pixels);
-    return best;
-}
-
-const char *vvi_encoder_lossless(enum AVPixelFormat pixels, enum AVCodecID source,
-                                 const AVOutputFormat *container)
+/* Among those that lose nothing of the pictures they get, the one that changes them the least
+   to begin with: where FFV1 has the depth and HEVC does not, it is FFV1 */
+static VviEncoderChoice choose_lossless(enum AVPixelFormat pixels, enum AVCodecID source,
+                                        const AVOutputFormat *container)
 {
     static const char *const lossless[] = { "ffv1", "libx265", "libx264", "libx264rgb" };
     const VviOptions options = { 0 };
@@ -188,7 +169,30 @@ const char *vvi_encoder_lossless(enum AVPixelFormat pixels, enum AVCodecID sourc
     /* last, the samples themselves, where the container has a name for their layout */
     if (!strcmp(container->name, "matroska") && avcodec_pix_fmt_to_codec_tag(pixels))
         consider(&best, usable("rawvideo", &options, container), pixels);
-    return best.codec && !best.match.loss ? best.codec->name : NULL;
+    return best;
+}
+
+VviEncoderChoice vvi_encoder_choose(const VviOptions *options, enum AVPixelFormat pixels,
+                                    enum AVCodecID source, const AVOutputFormat *container)
+{
+    VviEncoderChoice best = { 0 };
+    const AVCodec *codec;
+
+    if (options->video_codec) {
+        consider(&best, avcodec_find_encoder_by_name(options->video_codec), pixels);
+        return best;
+    }
+    if (options->lossless)
+        return choose_lossless(pixels, source, container);
+    /* a lossless source stays in its own codec: v210 gives v210 */
+    if (vvi_codec_is_lossless(source) && (codec = avcodec_find_encoder(source)))
+        consider(&best, usable(codec->name, options, container), pixels);
+    for (size_t i = 0; i < COUNT(similar); i++)
+        if (similar[i].source == source)
+            consider(&best, usable(similar[i].name, options, container), pixels);
+    for (size_t i = 0; i < COUNT(better); i++)
+        consider(&best, usable(better[i], options, container), pixels);
+    return best;
 }
 
 const char *vvi_encoder_lossy(enum AVPixelFormat pixels, enum AVCodecID source,
