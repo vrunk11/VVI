@@ -22,6 +22,7 @@
 #include "../io/input.h"
 #include "../io/output.h"
 #include "../io/platform.h"
+#include "light.h"
 #include "pack.h"
 #include "cadence.h"
 
@@ -46,6 +47,11 @@ typedef struct Job {
     int color_changed;          /* said once */
     int fields_changed;         /* the same */
     int accepts_conversion;     /* the user said yes */
+    int goes_beyond;            /* a picture of the source does, seen on a first try */
+    VviColor said;              /* by the source; format has what its colours are taken for */
+    int converts;               /* the pictures go to other primaries, and look the same */
+    enum AVColorPrimaries primaries; /* these, unspecified: those of the format */
+    int gamut_told;             /* the user knows */
     VviOutput output;
     AVPacket *packet;
     AVFrame *frame;
@@ -59,6 +65,9 @@ static int report(const char *what, const char *name, int error)
     fprintf(stderr, "vvi: %s%s%s: %s\n", what, name ? " " : "", name ? name : "", text);
     return error;
 }
+
+/* The source uses what limited range leaves beyond black and white, which players clip */
+#define ERROR_GOES_BEYOND FFERRTAG('v', 'g', 'b', 'y')
 
 /* End of the chain */
 static int write_picture(void *context, const VviFormat *format, AVFrame *picture)
@@ -78,7 +87,8 @@ static int write_picture(void *context, const VviFormat *format, AVFrame *pictur
 /* PQ spreads its levels over more light than 8 bits can hold without steps */
 #define HDR_DEPTH 10
 #define HDR_WHITE 400
-/* SDR takes more to hold as many levels, and highlights are pressed in it */
+/* SDR takes more to hold as many levels, and highlights are pressed in it. Wider primaries take
+   more too: the same colours use fewer of the levels. */
 #define SDR_MORE_BITS 2
 #define MOST_BITS 16
 /* ITU-R BT.2408: the light of white paper in HDR */
@@ -107,6 +117,11 @@ int vvi_gamut_valid(const char *name)
     return find_gamut(name) >= 0;
 }
 
+int vvi_range_valid(const char *name)
+{
+    return !strcmp(name, "limited") || !strcmp(name, "full");
+}
+
 /* The closest pixels of this depth: 4:1:1 and 4:1:0 only exist in 8 bits */
 static enum AVPixelFormat deeper(enum AVPixelFormat source, int depth)
 {
@@ -118,23 +133,30 @@ static enum AVPixelFormat deeper(enum AVPixelFormat source, int depth)
                                  depth);
 }
 
-/* The bits that -hdr and -sdr need when no depth is asked for, or the fewest more that exist */
+/* With at least this depth, the fewest bits that exist; the source itself when there are none */
+static enum AVPixelFormat at_least(enum AVPixelFormat source, int depth)
+{
+    enum AVPixelFormat pixels = AV_PIX_FMT_NONE;
+
+    for (; pixels == AV_PIX_FMT_NONE && depth <= MOST_BITS; depth++)
+        pixels = deeper(source, depth);
+    return pixels == AV_PIX_FMT_NONE ? source : pixels;
+}
+
+/* The bits that -hdr and -sdr need when no depth is asked for */
 static enum AVPixelFormat pixels_for_light(const VviOptions *options, enum AVPixelFormat source)
 {
     const int own = vvi_pixels_depth(source);
-    enum AVPixelFormat pixels = AV_PIX_FMT_NONE;
 
-    for (int depth = options->hdr ? FFMAX(own, HDR_DEPTH) : FFMIN(own + SDR_MORE_BITS, MOST_BITS);
-         pixels == AV_PIX_FMT_NONE && depth <= MOST_BITS; depth++)
-        pixels = deeper(source, depth);
-    return pixels == AV_PIX_FMT_NONE ? source : pixels;
+    return at_least(source, options->hdr ? FFMAX(own, HDR_DEPTH) :
+                                           FFMIN(own + SDR_MORE_BITS, MOST_BITS));
 }
 
 /* The steps the options ask for, see src/filters */
 static int add_steps(Job *job)
 {
     const VviOptions *options = &job->options;
-    const int gamut = find_gamut(options->gamut);
+    const int gamut = find_gamut(options->use_primary ? "source" : options->gamut);
 
     if (!options->hdr && !options->sdr)
         return 0;
@@ -142,7 +164,6 @@ static int add_steps(Job *job)
         return AVERROR(EINVAL);
     if (options->sdr) {
         job->sdr.white = options->white ? options->white : SDR_WHITE;
-        job->sdr.gamut = options->gamut ? gamuts[gamut].primaries : AVCOL_PRI_UNSPECIFIED;
         job->sdr.window = options->window;
         return vvi_chain_add(job->chain, &vvi_sdr, &job->sdr);
     }
@@ -154,6 +175,79 @@ static int add_steps(Job *job)
     return vvi_chain_add(job->chain, &vvi_hdr, &job->hdr);
 }
 
+/* The gamut that pictures go to; "source" for none. -hdr has its own way. */
+static int gamut_of(const VviOptions *options)
+{
+    const int kept = options->hdr || (options->use_primary && (!options->gamut || options->sdr));
+
+    return find_gamut(kept ? "source" : options->gamut);
+}
+
+/* Can the output say its primaries? When it cannot and these were asked for, the user decides:
+   negative. Else 0, and `instead` is said once. */
+static int check_primaries(Job *job, enum AVCodecID codec, const char *instead)
+{
+    const VviOptions *options = &job->options;
+    const AVOutputFormat *container = job->output.format->oformat;
+    char problem[160];
+
+    if (vvi_says_primaries(container, codec))
+        return 1;
+    snprintf(problem, sizeof(problem), "%s in %s cannot say how saturated its colours are",
+             avcodec_get_name(codec), container->name);
+    if (options->gamut || options->use_primary)
+        return vvi_accepts_mkv(options, problem) ? VVI_ERROR_USE_MKV : AVERROR(EINVAL);
+    if (!job->gamut_told)
+        fprintf(stderr, "vvi: %s, they %s\n", problem, instead);
+    job->gamut_told = 1;
+    return 0;
+}
+
+/* -sdr writes the primaries that the pictures have by now. A file that cannot say them says
+   nothing, the pictures are the same. */
+static int choose_sdr_primaries(Job *job)
+{
+    job->sdr.gamut = vvi_light_primaries(&job->format);
+    return !job->encoder ? 0 : FFMIN(check_primaries(job, job->encoder->id,
+                                                     "are written without saying it"), 0);
+}
+
+/* Pictures are taken for what a wider screen shows of the same numbers, if the output can say so.
+   With -use-primary it is converted instead. Returns 1 when the colours of the format change. */
+static int widen(Job *job, VviFormat *format, enum AVCodecID codec)
+{
+    const VviOptions *options = &job->options;
+    const int gamut = gamut_of(options);
+    VviFormat wide = *format;
+    int ret;
+
+    if (gamut < 0 || gamuts[gamut].primaries == AVCOL_PRI_UNSPECIFIED)
+        return 0;
+    if (!vvi_color_widen(&wide, gamuts[gamut].primaries)) {
+        if (options->gamut && !job->gamut_told) {
+            fprintf(stderr, "vvi: -gamut %s changes nothing: the source has no colour, or has "
+                    "primaries as wide already\n", options->gamut);
+            job->gamut_told = 1;
+        }
+        return 0;
+    }
+    if ((ret = check_primaries(job, codec, "stay as in the source")) <= 0)
+        return ret;
+    if (!job->gamut_told)
+        fprintf(stderr, options->use_primary ?
+                "vvi: the colours are converted to %s, and look the same\n" :
+                "vvi: the colours are shown as %s, more saturated; -use-primary keeps those of the "
+                "source\n", gamuts[gamut].name);
+    job->gamut_told = 1;
+    if (options->use_primary) {
+        vvi_color_complete(format);
+        job->primaries = wide.color.primaries;
+    } else {
+        *format = wide;
+    }
+    return 1;
+}
+
 /* Chooses the encoder and the pixels it gets: those of the source, at the depth asked for,
    or better ones. Worse ones are for the user to accept. */
 static int choose_pixels(Job *job, enum AVPixelFormat source)
@@ -161,6 +255,8 @@ static int choose_pixels(Job *job, enum AVPixelFormat source)
     const int depth = job->options.depth;
     const enum AVPixelFormat wanted =
         depth ? vvi_pixels_with_depth(source, depth) :
+        job->converts ? at_least(source, FFMIN(vvi_pixels_depth(source) + SDR_MORE_BITS,
+                                               MOST_BITS)) :
         job->options.hdr || job->options.sdr ? pixels_for_light(&job->options, source) : source;
     char from[64], to[64], problem[240];
     VviEncoderChoice choice;
@@ -187,7 +283,7 @@ static int choose_pixels(Job *job, enum AVPixelFormat source)
         if (!job->accepts_conversion && !vvi_accepts_conversion(&job->options, problem))
             return AVERROR(EINVAL);
         job->accepts_conversion = 1;
-    } else if (choice.match.gain) {
+    } else if (choice.match.gain && !job->goes_beyond) {
         fprintf(stderr, "vvi: %s does not take %s, it gets %s\n", choice.codec->name, from, to);
     }
     job->encoder = choice.codec;
@@ -198,6 +294,7 @@ static int choose_pixels(Job *job, enum AVPixelFormat source)
 /* What the encoder gets. The colorimetry only changes with the kind of pixels. */
 static VviFormat target_of(const Job *job)
 {
+    const char *range = job->options.range;
     VviFormat target = job->format;
 
     target.pixels = job->pixels;
@@ -206,15 +303,56 @@ static VviFormat target_of(const Job *job)
     if (job->options.hdr)
         target.color = vvi_hdr_color(&job->hdr, &target.color, target.pixels);
     if (job->options.sdr)
-        target.color = vvi_sdr_color(&target.color, target.pixels);
+        target.color = vvi_sdr_color(&job->sdr, &target.color, target.pixels);
+    if (job->primaries != AVCOL_PRI_UNSPECIFIED) {
+        target.color.primaries = job->primaries;
+        /* players expect this matrix with them */
+        if (job->primaries == AVCOL_PRI_BT2020 && target.color.matrix != AVCOL_SPC_RGB)
+            target.color.matrix = AVCOL_SPC_BT2020_NCL;
+    }
+    if (range)
+        target.color.range = strcmp(range, "full") ? AVCOL_RANGE_MPEG : AVCOL_RANGE_JPEG;
     return target;
 }
 
+/* Full range that nothing announces is shown wrong. It becomes limited, unless it was asked for:
+   then the output has to be able to say it. */
+static int check_range(const Job *job, VviFormat *target)
+{
+    const AVOutputFormat *container = job->output.format->oformat;
+    const int rgb = !!(av_pix_fmt_desc_get(target->pixels)->flags & AV_PIX_FMT_FLAG_RGB);
+    char problem[160];
+
+    if (rgb && job->options.range) {
+        fputs("vvi: -range is for YUV, the output is in RGB\n", stderr);
+        return AVERROR(EINVAL);
+    }
+    if (!rgb && target->color.range == AVCOL_RANGE_JPEG && job->encoder &&
+        !vvi_says_full_range(container, job->encoder->id)) {
+        snprintf(problem, sizeof(problem), "%s in %s cannot say that the video is in full range",
+                 job->encoder->name, container->name);
+        if (job->options.range) {
+            if (vvi_says_full_range(av_guess_format("matroska", NULL, NULL), job->encoder->id))
+                return vvi_accepts_mkv(&job->options, problem) ? VVI_ERROR_USE_MKV :
+                                                                 AVERROR(EINVAL);
+            fprintf(stderr, "vvi: %s\n", problem);
+            return AVERROR(EINVAL);
+        }
+        fprintf(stderr, "vvi: %s, it becomes limited\n", problem);
+        target->color.range = AVCOL_RANGE_MPEG;
+    }
+    if (vvi_is_limited(target))
+        target->pixels = vvi_pixels_plain(target->pixels);
+    return 0;
+}
+
 /* Opens the chain. When processing goes beyond black and white, the encoder gets the fewest
-   more bits it has that lose nothing. */
+   more bits it has that lose nothing, or full range when that is enough and can be told. */
 static int open_chain(Job *job)
 {
     const int source = vvi_pixels_depth(job->format.pixels);
+    enum VviOverflow overflow;
+    int narrowed;
     VviFormat target;
     int ret;
 
@@ -222,23 +360,47 @@ static int open_chain(Job *job)
     if (job->format.pixels != job->source &&
         (ret = choose_pixels(job, job->format.pixels)) < 0)
         return ret;
-    if (job->encoder)
+    if (job->encoder) {
         job->options.video_codec = job->encoder->name;
+        if ((ret = widen(job, &job->format, job->encoder->id)) < 0)
+            return ret;
+    }
+    if (job->options.sdr && (ret = choose_sdr_primaries(job)) < 0)
+        return ret;
     target = target_of(job);
-    if ((ret = vvi_chain_set_target(job->chain, &target)) < 0 ||
+    if ((ret = check_range(job, &target)) < 0 ||
+        (ret = vvi_chain_set_target(job->chain, &target)) < 0 ||
         (ret = vvi_chain_open(job->chain, &job->format, job->options.bits)) < 0)
         return ret;
-    if (!job->options.depth && job->encoder && vvi_chain_format(job->chain)->overflow) {
-        const VviMatch match = vvi_encoder_match(job->encoder, vvi_chain_pixels(job->chain));
+    overflow = vvi_chain_format(job->chain)->overflow;
+    narrowed = vvi_chain_narrows(job->chain);
+    if (overflow == VVI_NEAR && !job->options.range && job->encoder &&
+        vvi_says_full_range(job->output.format->oformat, job->encoder->id)) {
+        fputs("vvi: the output is in full range, to keep what goes beyond black and white\n",
+              stderr);
+        target.color.range = AVCOL_RANGE_JPEG;
+        if ((ret = vvi_chain_set_target(job->chain, &target)) < 0)
+            return ret;
+    } else if (!job->options.depth && job->encoder &&
+               (narrowed || (overflow && target.color.range != AVCOL_RANGE_JPEG) ||
+                overflow == VVI_BEYOND)) {
+        const enum AVPixelFormat pixels = vvi_chain_pixels(job->chain);
+        const VviMatch match =
+            vvi_encoder_match(job->encoder, narrowed || overflow == VVI_NEAR ?
+                                            at_least(pixels, vvi_pixels_depth(pixels) + 1) :
+                                            pixels);
 
         if (match.pixels != AV_PIX_FMT_NONE && !match.loss)
             target.pixels = match.pixels;
         if (vvi_pixels_depth(target.pixels) > vvi_pixels_depth(job->pixels))
-            fprintf(stderr, "vvi: %d bits in the output, for what processing adds\n",
+            fprintf(stderr, "vvi: %d bits in the output, to keep every level\n",
                     vvi_pixels_depth(target.pixels));
         if (vvi_pixels_depth(target.pixels) <= source)
-            fputs("vvi: warning: no more bits than in the source: where processing goes beyond "
-                  "black and white, some levels next to them become one\n", stderr);
+            fputs(narrowed ? "vvi: warning: no more bits than in the source: limited range has "
+                             "fewer levels, some become one\n" :
+                             "vvi: warning: no more bits than in the source: where processing goes "
+                             "beyond black and white, some levels next to them become one\n",
+                  stderr);
         if ((ret = vvi_chain_set_target(job->chain, &target)) < 0)
             return ret;
     }
@@ -292,6 +454,8 @@ static int process(Job *job, AVFrame *picture)
 
     if (!job->chain_opened) {
         job->format = vvi_input_format(&job->input, picture);
+        job->format.overflow = job->goes_beyond ? VVI_NEAR : VVI_INSIDE;
+        job->said = job->format.color;
         ret = open_chain(job);
         if (ret == VVI_ERROR_USE_MKV)
             return ret;
@@ -319,11 +483,16 @@ static int process(Job *job, AVFrame *picture)
         return AVERROR(ENOSYS);
     }
     color = vvi_color_of(picture);
-    if (!job->color_changed && !vvi_color_equal(&color, &job->format.color)) {
+    if (!job->color_changed && !vvi_color_equal(&color, &job->said)) {
         fputs("vvi: warning: the colorimetry of the source changes on the way, "
               "the output keeps the first one\n", stderr);
         job->color_changed = 1;
     }
+    /* the range of the file is written at its start: from there again. -hdr and -sdr have a light
+       for what is beyond. */
+    if (!job->goes_beyond && !job->options.hdr && !job->options.sdr &&
+        vvi_goes_beyond(picture, &job->format))
+        return ERROR_GOES_BEYOND;
     follow_fields(job, picture);
     ret = vvi_chain_push(job->chain, picture);
     if (ret == AVERROR(ENOMEM) && vvi_chain_delay(job->chain) > 0)
@@ -462,6 +631,56 @@ static int encode_whole(Job *job)
     }
 }
 
+/* What the file says of its video before any picture is decoded */
+static VviFormat announced(const Job *job)
+{
+    const AVCodecParameters *video = job->input.format->streams[job->input.video]->codecpar;
+
+    return (VviFormat){
+        .width = video->width,
+        .height = video->height,
+        .pixels = job->input.decoder->pix_fmt,
+        .color = {
+            .range = video->color_range,
+            .primaries = video->color_primaries,
+            .transfer = video->color_trc,
+            .matrix = video->color_space,
+            .chroma_location = video->chroma_location,
+        },
+    };
+}
+
+/* Will the pictures be converted to other primaries? */
+static int converts(const Job *job)
+{
+    const int gamut = gamut_of(&job->options);
+    VviFormat format = announced(job);
+
+    return job->options.use_primary && gamut >= 0 && format.pixels != AV_PIX_FMT_NONE &&
+           gamuts[gamut].primaries != AVCOL_PRI_UNSPECIFIED &&
+           vvi_color_widen(&format, gamuts[gamut].primaries);
+}
+
+/* Its packets go straight to the output, only what they say of their colours may change */
+static int copy_video(Job *job)
+{
+    const AVCodecParameters *video = job->input.format->streams[job->input.video]->codecpar;
+    VviFormat format = announced(job);
+    int ret = 0;
+
+    /* Dolby Vision has colours of its own, that nothing else says */
+    if (!av_packet_side_data_get(video->coded_side_data, video->nb_coded_side_data,
+                                 AV_PKT_DATA_DOVI_CONF) &&
+        (ret = widen(job, &format, video->codec_id)) < 0)
+        return ret;
+    vvi_input_keep_packets(&job->input);
+    ret = vvi_output_start_copy(&job->output, ret ? &format.color : NULL);
+    if (ret < 0)
+        return report("cannot write", job->options.output, ret);
+    job->copies_video = 1;
+    return 0;
+}
+
 /* The video is copied when nothing changes its pictures and the container takes it, else encoded
    without loss, unless an option asks for a codec or for a quality */
 static int choose_video(Job *job)
@@ -471,7 +690,8 @@ static int choose_video(Job *job)
     const int copy = options->video_codec && !strcmp(options->video_codec, "copy");
     const AVCodec *encoder = options->video_codec && !copy ?
                              avcodec_find_encoder_by_name(options->video_codec) : NULL;
-    const int changed = options->depth || !vvi_chain_is_empty(job->chain);
+    const int changed = options->depth || options->range || job->converts ||
+                        !vvi_chain_is_empty(job->chain);
     int asked, ret;
 
     if (encoder && !vvi_container_fits(container, encoder->id)) {
@@ -495,12 +715,7 @@ static int choose_video(Job *job)
         if ((ret = check_fields(job, vvi_input_field_order(&job->input),
                                 vvi_codec_says_fields(codec), avcodec_get_name(codec))) < 0)
             return ret;
-        vvi_input_keep_packets(&job->input);
-        ret = vvi_output_start_copy(&job->output);
-        if (ret < 0)
-            return report("cannot write", options->output, ret);
-        job->copies_video = 1;
-        return 0;
+        return copy_video(job);
     }
     if (copy)
         fprintf(stderr, "vvi: warning: %s cannot hold the video as it is, it is encoded again\n",
@@ -552,6 +767,7 @@ static int open_output(Job *job)
             report("cannot prepare", job->options.output, ret);
         return ret;
     }
+    job->converts = converts(job);
     if ((ret = choose_video(job)) < 0 || job->copies_video ||
         job->input.decoder->pix_fmt == AV_PIX_FMT_NONE)
         return ret;
@@ -611,9 +827,28 @@ static void release(Job *job)
     vvi_input_close(&job->input);
 }
 
+/* From the start, with what was learnt */
+static int start_again(Job *job, const VviOptions *options)
+{
+    Job again = { .options = *options, .source = AV_PIX_FMT_NONE,
+                  .primaries = AVCOL_PRI_UNSPECIFIED, .mkv = job->mkv,
+                  .accepts_conversion = job->accepts_conversion,
+                  .goes_beyond = job->goes_beyond, .gamut_told = job->gamut_told,
+                  .output.asked = job->output.asked, .output.answer = job->output.answer };
+    int ret;
+
+    again.options.output = job->options.output;
+    again.options.container = job->options.container;
+    release(job);
+    *job = again;
+    ret = prepare(job);
+    return ret < 0 ? ret : run(job);
+}
+
 int vvi_transcode(const VviOptions *options)
 {
-    Job job = { .options = *options, .source = AV_PIX_FMT_NONE };
+    Job job = { .options = *options, .source = AV_PIX_FMT_NONE,
+                .primaries = AVCOL_PRI_UNSPECIFIED };
     int ret;
 
     av_log_set_level(AV_LOG_ERROR);
@@ -624,18 +859,13 @@ int vvi_transcode(const VviOptions *options)
     ret = prepare(&job);
     if (ret >= 0)
         ret = run(&job);
-    /* only the first picture said that this container does not suit: from the start again */
-    if (ret == VVI_ERROR_USE_MKV && (ret = move_to_mkv(&job)) >= 0) {
-        Job again = { .options = *options, .source = AV_PIX_FMT_NONE, .mkv = job.mkv,
-                      .accepts_conversion = job.accepts_conversion };
-
-        again.options.output = job.options.output;
-        again.options.container = job.options.container;
-        release(&job);
-        job = again;
-        ret = prepare(&job);
-        if (ret >= 0)
-            ret = run(&job);
+    /* only the pictures said that the container or the range does not suit */
+    while (ret == VVI_ERROR_USE_MKV || ret == ERROR_GOES_BEYOND) {
+        if (ret == ERROR_GOES_BEYOND)
+            job.goes_beyond = 1;
+        else if ((ret = move_to_mkv(&job)) < 0)
+            break;
+        ret = start_again(&job, options);
     }
     if (ret >= 0)
         summarize(&job);

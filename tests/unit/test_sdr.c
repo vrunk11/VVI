@@ -19,6 +19,7 @@ static int got[3];          /* on the left */
 static int right[3];
 static int pictures;
 static int marked;
+static enum AVColorPrimaries written;       /* those the output should say */
 
 static int receive(void *context, const VviFormat *format, AVFrame *picture)
 {
@@ -34,7 +35,7 @@ static int receive(void *context, const VviFormat *format, AVFrame *picture)
     }
     pictures++;
     marked = picture->color_trc == AVCOL_TRC_BT709 && picture->colorspace == AVCOL_SPC_BT709 &&
-             format->color.primaries == AVCOL_PRI_BT709 && !format->color.has_mastering &&
+             format->color.primaries == written && !format->color.has_mastering &&
              !format->color.has_light;
     return 0;
 }
@@ -57,7 +58,8 @@ static int run_two(const VviHdrSettings *there, const VviSdrSettings *back,
     int ret;
 
     target.pixels = AV_PIX_FMT_YUV444P12;
-    target.color = vvi_sdr_color(&format.color, target.pixels);
+    target.color = vvi_sdr_color(back, &format.color, target.pixels);
+    written = back->gamut;
     picture->format = format.pixels;
     picture->width = WIDTH;
     picture->height = HEIGHT;
@@ -113,8 +115,8 @@ int main(void)
     static const int full_red[] = { 250, 409, 960 };
     /* green and blue at 35 % of the signal: BT.709 has no such little green either */
     static const int less_red[] = { 492, 445, 803 };
-    const VviSdrSettings usual = { 203, AVCOL_PRI_UNSPECIFIED, 0 };
-    const VviSdrSettings undo = { 203, AVCOL_PRI_SMPTE432, 0 };
+    const VviSdrSettings usual = { 203, AVCOL_PRI_BT709, 0 };
+    const VviSdrSettings in_p3 = { 203, AVCOL_PRI_SMPTE432, 0 };
     const VviHdrSettings faithful = { 203, AVCOL_PRI_UNSPECIFIED };
     const VviHdrSettings p3 = { 203, AVCOL_PRI_SMPTE432 };
     const VviHdrSettings widest = { 203, AVCOL_PRI_BT2020 };
@@ -136,7 +138,8 @@ int main(void)
         CHECK(near(502 * 4, 2048, 2048));
         CHECK(run(&faithful, &usual, AVCOL_TRC_BT709, red, bits) == 0);
         CHECK(near(204 * 4, 435 * 4, 848 * 4));
-        CHECK(run(&p3, &undo, AVCOL_TRC_BT709, red, bits) == 0);
+        /* the same numbers, said to be P3: what an SDR source becomes on its own */
+        CHECK(run(&p3, &in_p3, AVCOL_TRC_BT709, red, bits) == 0 && marked);
         /* the red of P3 is a hair out of BT.2020, which puts a little blue in it */
         CHECK(near(827, 1822, 3385));
         /* a red that BT.709 does not have becomes the most it has */

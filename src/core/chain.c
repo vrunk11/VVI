@@ -59,6 +59,7 @@ struct VviChain {
     VviWeaver *weaver;  /* before the output, where fields are always woven */
     enum AVPixelFormat source;
     int opened;
+    enum AVColorRange range;    /* YUV is packed in it; unspecified: in its own */
     int untouched;      /* nothing to do: the pictures go straight through */
     double seconds;     /* of the window */
     VviWindow *window;  /* once a picture needed one */
@@ -220,11 +221,17 @@ static int open_converters(VviChain *chain, VviFormat *format)
     return 0;
 }
 
+static int is_rgb(enum AVPixelFormat pixels)
+{
+    return !!(av_pix_fmt_desc_get(pixels)->flags & AV_PIX_FMT_FLAG_RGB);
+}
+
 /* Prepares what is between the steps and the target: the depth when packing, which rounds
    once, then chroma by our own conversion, or whatever is left by FFmpeg */
 static int reach_target(VviChain *chain)
 {
     VviFormat *output = &chain->output;
+    VviFormat packed;
     enum AVPixelFormat pixels;
     int chroma;
 
@@ -233,7 +240,8 @@ static int reach_target(VviChain *chain)
     vvi_convert_free(chain->convert);
     chain->convert = NULL;
     output->pixels = chain->natural;
-    chain->untouched = !chain->count;
+    chain->range = AVCOL_RANGE_UNSPECIFIED;
+    chain->untouched = !chain->count && !output->overflow;
     chain->delivered = *output;
     if (!chain->has_target)
         return 0;
@@ -243,21 +251,31 @@ static int reach_target(VviChain *chain)
                 av_q2d(output->frame_rate), av_q2d(chain->target.frame_rate));
         return AVERROR(ENOSYS);
     }
+    /* the range changes with the depth, in the same rounding */
+    packed = *output;
+    if (chain->target.color.range != AVCOL_RANGE_UNSPECIFIED && vvi_packable(output->pixels) &&
+        !is_rgb(output->pixels) && !is_rgb(chain->target.pixels)) {
+        chain->range = packed.color.range = chain->target.color.range;
+        if (vvi_is_limited(output) != vvi_is_limited(&packed))
+            chain->untouched = 0;
+        if (vvi_is_limited(&packed))
+            output->pixels = packed.pixels = vvi_pixels_plain(output->pixels);
+    }
     /* pictures no step touches keep their depth until chroma, which rounds once with it */
-    chroma = vvi_chroma_suits(output, &chain->target);
-    pixels = chroma && !chain->count ? output->pixels :
+    chroma = vvi_chroma_suits(&packed, &chain->target);
+    pixels = chroma && chain->untouched ? output->pixels :
              vvi_pixels_with_depth(output->pixels, vvi_pixels_depth(chain->target.pixels));
     if (pixels != AV_PIX_FMT_NONE && pixels != output->pixels) {
-        output->pixels = pixels;
+        output->pixels = packed.pixels = pixels;
         chain->untouched = 0;
     }
     chain->delivered = *output;
     chain->delivered.pixels = chain->target.pixels;
     chain->delivered.color = chain->target.color;
-    if (output->pixels == chain->target.pixels && !vvi_differences(output, &chain->target))
+    if (packed.pixels == chain->target.pixels && !vvi_differences(&packed, &chain->target))
         return 0;
     if (chroma)
-        return vvi_chroma_new(&chain->chroma, output, &chain->delivered,
+        return vvi_chroma_new(&chain->chroma, &packed, &chain->delivered,
                               chain->bits == 64 ? 64 : 0,
                               chain->has_chroma_settings ? &chain->chroma_settings : NULL);
     if (!vvi_convertible(output->pixels, chain->target.pixels)) {
@@ -301,7 +319,10 @@ int vvi_chain_open(VviChain *chain, const VviFormat *input, int bits)
     chain->seconds = default_window(&format);
     /* one more bit, or two where no format has just one more */
     depth = FFMAX(vvi_pixels_depth(input->pixels) + 1, vvi_pixels_depth(format.pixels));
-    for (; format.overflow && depth <= 16; depth++) {
+    /* full range has nothing more to give when it is there already */
+    if (format.overflow == VVI_NEAR && !vvi_is_limited(&format))
+        chain->output.overflow = format.overflow = VVI_BEYOND;
+    for (; format.overflow == VVI_BEYOND && depth <= 16; depth++) {
         enum AVPixelFormat pixels = vvi_pixels_with_depth(format.pixels, depth);
 
         if (pixels != AV_PIX_FMT_NONE) {
@@ -321,6 +342,11 @@ const VviFormat *vvi_chain_format(const VviChain *chain)
 enum AVPixelFormat vvi_chain_pixels(const VviChain *chain)
 {
     return chain->natural;
+}
+
+int vvi_chain_narrows(const VviChain *chain)
+{
+    return chain->range == AVCOL_RANGE_MPEG && !vvi_is_limited(&chain->output);
 }
 
 int vvi_chain_set_depth(VviChain *chain, int depth)
@@ -369,9 +395,12 @@ static int matches(const VviPicture *picture, const VviFormat *format)
 /* Sends a picture in a format of files out of the chain. It may take its contents. */
 static int deliver(VviChain *chain, AVFrame *frame)
 {
-    const int ret = chain->chroma ? vvi_chroma_convert(chain->chroma, frame) :
-                    chain->convert ? vvi_convert(chain->convert, frame) : 0;
+    int ret;
 
+    if (chain->range != AVCOL_RANGE_UNSPECIFIED)
+        frame->color_range = chain->range;
+    ret = chain->chroma ? vvi_chroma_convert(chain->chroma, frame) :
+          chain->convert ? vvi_convert(chain->convert, frame) : 0;
     return ret < 0 ? ret : chain->receiver(chain->context, &chain->delivered, frame);
 }
 
@@ -379,8 +408,8 @@ static int deliver(VviChain *chain, AVFrame *frame)
 static int write(VviChain *chain, VviPicture *picture, VviStrength strength)
 {
     AVFrame *frame = av_frame_alloc();
-    int ret = frame ? vvi_pack(picture, &chain->output, chain->source, strength, frame) :
-                      AVERROR(ENOMEM);
+    int ret = !frame ? AVERROR(ENOMEM) :
+              vvi_pack(picture, &chain->output, chain->source, strength, chain->range, frame);
 
     vvi_picture_free(picture);
     if (ret >= 0)

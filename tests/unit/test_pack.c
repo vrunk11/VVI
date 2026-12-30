@@ -9,6 +9,7 @@
 #include "vvi/chain.h"
 #include "check.h"
 #include "samples.h"
+#include "../../src/core/pack.h"
 
 /* Odd, so that subsampled chroma is rounded */
 #define WIDTH 37
@@ -52,7 +53,7 @@ static int gain_open(void *state, const void *settings, const VviFormat *in,
 
     (void)in;
     if (by.num != by.den)
-        out->overflow = by.num > by.den;
+        out->overflow = by.num > by.den ? VVI_BEYOND : VVI_INSIDE;
     *(AVRational *)state = by;
     return 0;
 }
@@ -137,7 +138,7 @@ static int bold_open(void *state, const void *settings, const VviFormat *in,
     (void)state;
     (void)settings;
     (void)in;
-    out->overflow = 1;
+    out->overflow = VVI_BEYOND;
     return 0;
 }
 
@@ -270,6 +271,119 @@ static int check_case(const Case *test, int bits)
     return 0;
 }
 
+/* Every value that limited range can write, from 1 to 254: this source goes beyond white */
+static int from_1_to_254(int depth, int component, int x, int y)
+{
+    (void)depth;
+    (void)y;
+    return component ? 128 : FFMIN(x + 1, 254);
+}
+
+/* It comes back within full range, and is told so. A few values out are left to compression. */
+static int check_beyond(int bits)
+{
+    VviFormat format = {
+        .width = 254, .height = 100, .pixels = AV_PIX_FMT_YUV444P, .color.range = TV,
+    };
+    AVFrame *picture = frame_new(format.pixels, 254, 100, from_1_to_254);
+    AVFrame *result = av_frame_alloc();
+    VviChain *chain = vvi_chain_new(keep, result);
+    VviFormat target;
+    int levels = 1;
+
+    CHECK(picture && result && chain && vvi_goes_beyond(picture, &format));
+    format.color.range = PC;
+    CHECK(!vvi_goes_beyond(picture, &format));
+    format.color.range = TV;
+
+    format.overflow = VVI_NEAR;
+    target = format;
+    target.color.range = PC;
+    CHECK(vvi_chain_set_target(chain, &target) == 0 && vvi_chain_open(chain, &format, bits) == 0);
+    CHECK(vvi_chain_format(chain)->pixels == format.pixels);
+    CHECK(vvi_chain_push(chain, picture) == 0 && vvi_chain_finish(chain) == 0);
+    CHECK(result->format == (int)format.pixels && result->color_range == PC);
+    for (int x = 1; x < 254; x++) {
+        const int step = sample_get(result, 0, x, 50) - sample_get(result, 0, x - 1, 50);
+
+        CHECK(step >= 0);
+        levels += step > 0;
+    }
+    /* clipping would keep 220 */
+    CHECK(levels >= 230 && sample_get(result, 0, 253, 50) == 255);
+    CHECK(sample_get(result, 0, 234, 50) < 245 && sample_get(result, 1, 9, 9) == 128);
+    vvi_chain_free(chain);
+    av_frame_free(&picture);
+    av_frame_free(&result);
+
+    constant = 128;
+    picture = frame_new(format.pixels, 254, 100, same_everywhere);
+    CHECK(picture);
+    for (int x = 0; x < 254; x++)
+        picture->data[0][x] = x < 200 ? 254 : 128;
+    CHECK(!vvi_goes_beyond(picture, &format));
+    for (int x = 0; x < 254; x++)
+        picture->data[0][picture->linesize[0] + x] = 1;
+    CHECK(vvi_goes_beyond(picture, &format));
+    av_frame_free(&picture);
+    return 0;
+}
+
+/* To the other range: one level of the source, and what it becomes */
+static int check_range(int bits)
+{
+    static const struct {
+        enum AVPixelFormat from, to;
+        enum AVColorRange in_range, out_range;
+        int component, in, out;
+    } changes[] = {
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P, TV, PC, 0, 16, 0 },
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P, TV, PC, 0, 235, 255 },
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P10, TV, PC, 0, 235, 1023 },
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P, TV, PC, 1, 128, 128 },
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P, TV, PC, 1, 240, 255 },
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P, PC, TV, 0, 0, 16 },
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P, PC, TV, 0, 255, 235 },
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P9, PC, TV, 0, 255, 470 },
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P9, PC, TV, 2, 128, 256 },
+        { AV_PIX_FMT_YUV444P10, AV_PIX_FMT_YUV444P10, PC, TV, 0, 1023, 940 },
+        { AV_PIX_FMT_YUVJ444P, AV_PIX_FMT_YUV444P, PC, TV, 0, 255, 235 },
+        { AV_PIX_FMT_YUVA444P, AV_PIX_FMT_YUVA444P, PC, TV, 3, 255, 255 },
+        /* a label that says what was already meant */
+        { AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P, AVCOL_RANGE_UNSPECIFIED, TV, 0, 235, 235 },
+    };
+
+    for (size_t i = 0; i < sizeof(changes) / sizeof(*changes); i++) {
+        const VviFormat format = {
+            .width = 32, .height = 16, .pixels = changes[i].from,
+            .color.range = changes[i].in_range,
+        };
+        AVFrame *picture, *result = av_frame_alloc();
+        VviChain *chain = vvi_chain_new(keep, result);
+        VviFormat target = format;
+        int got;
+
+        constant = changes[i].in;
+        picture = frame_new(format.pixels, 32, 16, same_everywhere);
+        CHECK(picture && result && chain);
+        target.pixels = changes[i].to;
+        target.color.range = changes[i].out_range;
+        CHECK(vvi_chain_set_target(chain, &target) == 0);
+        CHECK(vvi_chain_open(chain, &format, bits) == 0);
+        CHECK(vvi_chain_push(chain, picture) == 0 && vvi_chain_finish(chain) == 0);
+        CHECK(result->format == (int)target.pixels && result->color_range == target.color.range);
+        got = sample_get(result, changes[i].component, 3, 3);
+        if (got != changes[i].out) {
+            fprintf(stderr, "range change %d: %d becomes %d\n", (int)i, changes[i].in, got);
+            return 1;
+        }
+        vvi_chain_free(chain);
+        av_frame_free(&picture);
+        av_frame_free(&result);
+    }
+    return 0;
+}
+
 int main(void)
 {
     static const enum AVPixelFormat formats[] = {
@@ -286,6 +400,8 @@ int main(void)
     VviChain *chain;
 
     for (int bits = 32; bits <= 64; bits += 32) {
+        if (check_beyond(bits) || check_range(bits))
+            return 1;
         for (size_t i = 0; i < sizeof(formats) / sizeof(*formats); i++)
             if (check_mirror(formats[i], bits)) {
                 fprintf(stderr, "with %s in %d bits\n", av_get_pix_fmt_name(formats[i]), bits);

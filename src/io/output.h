@@ -30,6 +30,7 @@ typedef struct VviOutput {
     int64_t copied;     /* pictures written without being encoded */
     int64_t next_dts;   /* of the next one, in the time base of its stream */
     AVBSFContext *layout; /* lays out the copied pictures as the container wants, or NULL */
+    AVBSFContext *label;  /* writes other colours in them, which stay as they are, or NULL */
     char *still;        /* of each input stream: it is copied without following the cadence */
     VviFallback answer; /* about the sound, when asked is set: it goes for every track */
     int asked;
@@ -44,8 +45,9 @@ void vvi_output_close(VviOutput *output);
 
 /* Can the video of the source be written as it is? */
 int vvi_output_can_copy_video(const VviOutput *output);
-/* Writes the header for it. Its packets then go to vvi_output_copy() like the others. */
-int vvi_output_start_copy(VviOutput *output);
+/* Writes the header for it. Its packets then go to vvi_output_copy() like the others.
+   color: what the file says of its colours, NULL: the same as the source. */
+int vvi_output_start_copy(VviOutput *output, const VviColor *color);
 /* Opens the encoder for pictures of this format and writes the header. delay:
    seconds by which the pictures will come later than the sound beside them. */
 int vvi_output_start(VviOutput *output, const VviFormat *format, double delay);

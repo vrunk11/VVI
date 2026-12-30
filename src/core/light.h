@@ -56,6 +56,9 @@ static inline float vvi_table_at(const VviTable *table, float value)
 void vvi_light_mix(float mix[3][3], enum AVColorPrimaries from, enum AVColorPrimaries to);
 /* The primaries of such pictures, the usual ones when they do not say */
 enum AVColorPrimaries vvi_light_primaries(const VviFormat *format);
+/* Those of the two that hold more colours, the first when both hold as many. Unknown ones
+   hold none. */
+enum AVColorPrimaries vvi_wider_primaries(enum AVColorPrimaries a, enum AVColorPrimaries b);
 
 /* Works on a line: red, green and blue, `count` 3, or grey, `count` 1. Black is 0 and white
    is 1, as signals and not as light. Several lines are made at the same time. */

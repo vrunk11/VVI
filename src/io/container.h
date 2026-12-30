@@ -25,5 +25,9 @@ int vvi_interlaced(enum AVFieldOrder order);
 int vvi_container_says_fields(const AVOutputFormat *container);
 /* Does a video that is copied say it on its own? */
 int vvi_codec_says_fields(enum AVCodecID codec);
+/* Will players know that this video is in full range? */
+int vvi_says_full_range(const AVOutputFormat *container, enum AVCodecID codec);
+/* Will they know its primaries? */
+int vvi_says_primaries(const AVOutputFormat *container, enum AVCodecID codec);
 
 #endif

@@ -170,6 +170,25 @@ enum AVColorPrimaries vvi_light_primaries(const VviFormat *format)
     }
 }
 
+/* Twice the area of their triangle in CIE xy */
+static double extent(enum AVColorPrimaries primaries)
+{
+    const AVColorPrimariesDesc *known = av_csp_primaries_desc_from_id(primaries);
+    double red_x, red_y, green_x, green_y, blue_x, blue_y;
+
+    if (!known)
+        return 0;
+    red_x = av_q2d(known->prim.r.x), red_y = av_q2d(known->prim.r.y);
+    green_x = av_q2d(known->prim.g.x), green_y = av_q2d(known->prim.g.y);
+    blue_x = av_q2d(known->prim.b.x), blue_y = av_q2d(known->prim.b.y);
+    return fabs((green_x - red_x) * (blue_y - red_y) - (blue_x - red_x) * (green_y - red_y));
+}
+
+enum AVColorPrimaries vvi_wider_primaries(enum AVColorPrimaries a, enum AVColorPrimaries b)
+{
+    return extent(b) > extent(a) ? b : a;
+}
+
 static int is_rgb(enum AVPixelFormat pixels)
 {
     return !!(av_pix_fmt_desc_get(pixels)->flags & AV_PIX_FMT_FLAG_RGB);

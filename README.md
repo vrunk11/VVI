@@ -9,7 +9,7 @@ stays adjustable so it can fit into your own workflow.
 The only processing so far makes HDR10 of SDR, and SDR of HDR.
 
 The output keeps what the source is: size, 8 to 16 bits, 4:2:0, 4:2:2, 4:4:4 or RGB,
-colorimetry, HDR10 and HLG. The encoder is like the source when there is one, or better.
+range, HDR10 and HLG. The encoder is like the source when there is one, or better.
 When none keeps the layout of the colours, the closest better one is used: 4:1:1 and 4:2:0 become
 4:2:2. An encoder chosen with `-c:v` keeps its place in the same way. When it only has something
 worse, 4:2:0 for 4:2:2 for example, vvi asks whether to convert or stop; `-fallback convert`
@@ -24,17 +24,28 @@ is the most. `-white` is the brightness of white, in nits: 400 by default. Highl
 raised above it. The output has 10 bits at least. Televisions play it in HEVC: `-crf 18` gives
 that. A source already in HDR is refused.
 
-`-sdr` does the opposite, for PQ and HLG sources: BT.709 as all SDR is written, so that a
-television stretches its colours as usual. Where colours are more saturated than BT.709 can hold,
-the most saturated ones are pressed, just enough for all to fit: as with overshoots, the same way
-for the whole picture, and it comes and goes slowly, over 2 seconds at most (`-window` makes it
-shorter). Other pictures keep all their saturation. `-white` is the light of the source that the
-SDR white stands for, 203 nits by default: highlights are pressed under it. More keeps more of
-them, and is darker. The output has 2 more bits than the source, up to 16.
-Many televisions cannot read HEVC in 12 bits: `-depth 10` is for them. Dynamic metadata (HDR10+,
-Dolby Vision) is not used.
+`-sdr` does the opposite, for PQ and HLG sources: SDR in the range and the primaries of the source,
+most often BT.2020, said to be P3 when that is wider. A file that cannot say them says nothing.
+Where colours are more saturated than these can hold, the most saturated ones are pressed, just
+enough for all to fit: as with overshoots, the same way for the whole picture, and it comes and goes
+slowly, over 2 seconds at most (`-window` makes it shorter). Other pictures keep all their
+saturation. `-white` is the light of the source that the SDR white stands for, 203 nits by default:
+highlights are pressed under it. More keeps more of them, and is darker. The output has 2 more bits
+than the source, up to 16. Many televisions cannot read HEVC in 12 bits: `-depth 10` is for them.
+Dynamic metadata (HDR10+, Dolby Vision) is not used.
 
 Without either, HDR stays HDR and SDR stays SDR.
+
+SDR is written for BT.709 screens, which show dull colours. vvi says in the output that they are P3,
+as most recent screens have: the numbers of the pictures stay the same, players show them more
+saturated. A video that is copied stays a copy, only what it says of itself changes. `-gamut bt2020`
+goes further, and turns skin to red; `-use-primary` keeps the look of the primaries of the source,
+as `-gamut source` does; `-use-primary -gamut p3` or `bt2020` converts the pictures to these
+primaries, with 2 more bits, and they look the same. A source whose primaries are wider keeps them,
+in HDR as in SDR. Dolby Vision is left alone, and HDR that does not say its primaries. What SDR
+does not say, as most DVD, is written too: BT.601 or BT.709, by the size of its pictures. A few
+files cannot say any of this, FFV1 in AVI for example, and keep the colours of the source. Players
+that ignore what the file says show no difference.
 
 Interlaced pictures stay interlaced, with their two fields woven together. A source is interlaced
 as soon as its container or its video says so. Everything that processes it gets the fields apart,
@@ -48,6 +59,16 @@ in and rounded once, on the way out. The output has the depth of the source. Whe
 beyond black or white, it gets the fewest more bits the encoder takes, and no level of the source
 is lost. `-depth` chooses another depth for the output; with no more bits than the source, a few
 levels next to black and white become one where processing goes beyond them.
+
+A source in limited range (16 to 235 in 8 bits) may use the room left beyond black and white, which
+players clip. When more than 1 % of a picture does, vvi starts again and brings it back: the output
+is then in full range, or gets more bits when the file has no way to say so. A video that is copied
+is not looked at.
+
+`-range limited` or `-range full` chooses the range of the output: whatever the source has, and
+wherever processing went, the pictures are brought to it, black to black and white to white. From
+full to limited the output gets one more bit, as limited range has fewer levels. When the file
+cannot say full range, vvi asks whether to switch to mkv if that can.
 
 What goes beyond black and white is brought back rather than clipped, by a curve that only bends
 the ends of the range. It comes and goes evenly around the pictures that need it, and the others are

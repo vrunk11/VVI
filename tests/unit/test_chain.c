@@ -126,7 +126,7 @@ static int flash_open(void *state, const void *settings, const VviFormat *in,
     (void)target;
     (void)in;
     *(const int **)state = settings;
-    out->overflow = 1;
+    out->overflow = VVI_BEYOND;
     return 0;
 }
 

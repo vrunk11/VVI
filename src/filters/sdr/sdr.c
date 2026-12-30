@@ -72,15 +72,20 @@ typedef struct Range {
     double peak, white;
 } Range;
 
-VviColor vvi_sdr_color(const VviColor *source, enum AVPixelFormat pixels)
+VviColor vvi_sdr_color(const VviSdrSettings *settings, const VviColor *source,
+                       enum AVPixelFormat pixels)
 {
     const int rgb = !!(av_pix_fmt_desc_get(pixels)->flags & AV_PIX_FMT_FLAG_RGB);
+    const enum AVColorSpace matrix = settings->gamut == AVCOL_PRI_BT2020 ? AVCOL_SPC_BT2020_NCL :
+                                                                           AVCOL_SPC_BT709;
 
     return (VviColor){
-        .range = rgb ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG,
-        .primaries = AVCOL_PRI_BT709,
+        .range = rgb || source->range == AVCOL_RANGE_JPEG ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG,
+        /* what the source does not say is not made up */
+        .primaries = source->primaries == AVCOL_PRI_UNSPECIFIED ? source->primaries :
+                                                                  settings->gamut,
         .transfer = AVCOL_TRC_BT709,
-        .matrix = rgb ? AVCOL_SPC_RGB : AVCOL_SPC_BT709,
+        .matrix = rgb ? AVCOL_SPC_RGB : matrix,
         .chroma_location = source->chroma_location,
     };
 }
@@ -168,14 +173,13 @@ static int open_sdr(void *opaque, const void *opaque_settings, const VviFormat *
     if (settings->white <= 0)
         return AVERROR(EINVAL);
     range.unit = state->hlg ? USUAL_PEAK : VVI_PQ_PEAK;
-    out->color = vvi_sdr_color(&in->color, in->pixels);
+    out->color = vvi_sdr_color(settings, &in->color, in->pixels);
     out->color.chroma_location = target->color.chroma_location;
     out->pixels = vvi_light_pixels(in->pixels);
-    out->overflow = 0;
+    out->overflow = VVI_INSIDE;
     if (out->pixels == AV_PIX_FMT_NONE)
         return AVERROR(ENOSYS);
-    vvi_light_mix(state->mix, vvi_light_primaries(in),
-                  settings->gamut == AVCOL_PRI_UNSPECIFIED ? AVCOL_PRI_BT709 : settings->gamut);
+    vvi_light_mix(state->mix, vvi_light_primaries(in), settings->gamut);
     /* PQ is steep: more places */
     if ((ret = vvi_table_fill(&state->shown, -8, 1, 10, state->hlg ? show_hlg : show_pq,
                               NULL)) < 0 ||

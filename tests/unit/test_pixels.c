@@ -8,10 +8,62 @@
 
 #include <libavutil/pixdesc.h>
 
+#include "vvi/format.h"
 #include "../../src/io/pixels.h"
 #include "check.h"
 
 #define END AV_PIX_FMT_NONE
+
+/* The same numbers for a wider screen: only what is said of them changes */
+static int check_widen(void)
+{
+    const enum AVColorPrimaries p3 = AVCOL_PRI_SMPTE432;
+    VviFormat disc = { .width = 720, .height = 576, .pixels = AV_PIX_FMT_YUV420P,
+                       .color = { .range = AVCOL_RANGE_MPEG,
+                                  .primaries = AVCOL_PRI_UNSPECIFIED,
+                                  .transfer = AVCOL_TRC_UNSPECIFIED,
+                                  .matrix = AVCOL_SPC_UNSPECIFIED } };
+    VviFormat format = disc;
+
+    CHECK(vvi_color_widen(&format, p3));
+    CHECK(format.color.primaries == p3 && format.color.transfer == AVCOL_TRC_BT709);
+    CHECK(format.color.matrix == AVCOL_SPC_BT470BG && format.color.range == AVCOL_RANGE_MPEG);
+    /* only towards wider ones */
+    CHECK(!vvi_color_widen(&format, p3));
+    CHECK(vvi_color_widen(&format, AVCOL_PRI_BT2020));
+    CHECK(format.color.matrix == AVCOL_SPC_BT470BG);
+    CHECK(!vvi_color_widen(&format, p3) && format.color.primaries == AVCOL_PRI_BT2020);
+    /* the same three colours around another white */
+    format.color.primaries = AVCOL_PRI_SMPTE431;
+    CHECK(!vvi_color_widen(&format, p3));
+
+    /* the matrix goes with the primaries that the source had */
+    format = disc;
+    format.color.primaries = AVCOL_PRI_BT709;
+    CHECK(vvi_color_widen(&format, p3) && format.color.matrix == AVCOL_SPC_BT709);
+    format = disc;
+    format.pixels = AV_PIX_FMT_GBRP;
+    CHECK(vvi_color_widen(&format, p3) && format.color.matrix == AVCOL_SPC_RGB);
+
+    /* HDR in the same way, once it says its primaries */
+    format = disc;
+    format.color.transfer = AVCOL_TRC_SMPTE2084;
+    CHECK(!vvi_color_widen(&format, p3));
+    format.color.primaries = AVCOL_PRI_BT2020;
+    CHECK(!vvi_color_widen(&format, p3));
+    format.color.primaries = AVCOL_PRI_BT709;
+    CHECK(vvi_color_widen(&format, p3) && format.color.primaries == p3);
+    CHECK(format.color.transfer == AVCOL_TRC_SMPTE2084);
+    /* neither light itself nor pictures without colour */
+    format = disc;
+    format.color.transfer = AVCOL_TRC_LINEAR;
+    CHECK(!vvi_color_widen(&format, p3));
+    format = disc;
+    format.pixels = AV_PIX_FMT_GRAY8;
+    CHECK(!vvi_color_widen(&format, p3));
+    CHECK(vvi_color_equal(&format.color, &disc.color));
+    return 0;
+}
 
 typedef enum Kind { SAME, BETTER, WORSE } Kind;
 
@@ -100,5 +152,5 @@ int main(void)
     target.pixels = AV_PIX_FMT_YUV444P;
     vvi_pixels_adapt_color(AV_PIX_FMT_GBRP, &target);
     CHECK(target.color.matrix == AVCOL_SPC_BT470BG && target.color.range == AVCOL_RANGE_MPEG);
-    return 0;
+    return check_widen();
 }

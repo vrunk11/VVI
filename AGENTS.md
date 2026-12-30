@@ -93,8 +93,8 @@ the work still follows their vision, and whether they were understood. When it i
 - Write it in French, in short and simple words, the way the user puts things. No technical detail
   they did not bring up.
 - List only what the user asked for or approved. An idea of yours stays out until they say yes.
-- After each change, show the lines added or changed and ask whether they are right. Correct them
-  from the answer.
+- Before writing a new or changed rule, check that it does not stray from what is already in the
+  list, show it, and wait for the user to validate it.
 - When the code differs from what they asked, say it in the conversation.
 
 ## 3. Do not hand-edit reference files

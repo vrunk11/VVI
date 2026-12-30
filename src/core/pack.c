@@ -8,6 +8,7 @@
 
 #include <libavutil/common.h>
 #include <libavutil/intreadwrite.h>
+#include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
 
 #include "pack.h"
@@ -394,17 +395,22 @@ static void extremes(const VviPlane *plane, int bits, double *low, double *high)
         EXTREMES(int32_t);
 }
 
-/* Raises `strength` to what a value this far beyond an end needs */
-static void need(double *strength, double beyond, double distance)
+/* Raises `strength` to what a value this far beyond an end needs. What limited range can
+   write needs enough to come back under that end: the curve takes room, then what the slope
+   does not keep, from it. */
+static void need(double *strength, double beyond, double distance, double room, int near)
 {
-    *strength = FFMAX(*strength, FFMIN(beyond / (VVI_WHOLE_BEYOND * distance), 1));
+    const double whole = near ? room * distance + (1 - VVI_LEAST_SLOPE) * FFMAX(beyond, 0) :
+                                VVI_WHOLE_BEYOND * distance;
+
+    *strength = FFMAX(*strength, FFMIN(beyond / whole, 1));
 }
 
 VviStrength vvi_strength_needed(const VviPicture *picture, const VviFormat *format,
                                 enum AVPixelFormat source)
 {
     const double unit = (double)(INT64_C(1) << UNIT_BITS(picture->bits));
-    const int full = full_range(format);
+    const int full = full_range(format), near = format->overflow == VVI_NEAR;
     VviStrength strength = { { 0 } };
 
     for (int i = 0; i < picture->count; i++) {
@@ -418,18 +424,35 @@ VviStrength vvi_strength_needed(const VviPicture *picture, const VviFormat *form
         extremes(&picture->planes[i], picture->bits, &low, &high);
         /* the source reaches 0 in full range, a little further from grey than white */
         need(&strength.of[chroma ? VVI_CHROMA : VVI_BLACKS],
-             (full ? 0 : range.black) - low / unit, distance);
+             (full ? 0 : range.black) - low / unit, distance, VVI_BLACK_ROOM, near);
         need(&strength.of[chroma ? VVI_CHROMA : VVI_WHITES],
-             high / unit - range.white, distance);
+             high / unit - range.white, distance,
+             chroma ? VVI_BLACK_ROOM : VVI_WHITE_ROOM, near);
     }
     return strength;
 }
 
+/* To the other range: black goes to black and white to white, or grey to grey for chroma */
+static void stretch(Curve *curve, int full, int chroma, int source_depth, int depth, double unit)
+{
+    const Range from = range_of(full, chroma, source_depth);
+    const Range to = range_of(!full, chroma, depth);
+    /* the most saturated colours of full range: one code from the end that is the furthest */
+    const double wide = full ? from.last : from.white - from.black;
+    const double made = full ? to.white - to.black : to.last;
+
+    curve->scale = made * (1 << depth) / (wide * unit);
+    curve->offset = chroma ? (1 << (depth - 1)) - unit / 2 * curve->scale :
+                             to.black * (1 << depth) - from.black * unit * curve->scale;
+}
+
 int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFormat source,
-             VviStrength strength, AVFrame *frame)
+             VviStrength strength, enum AVColorRange range, AVFrame *frame)
 {
     const double unit = (double)(INT64_C(1) << UNIT_BITS(picture->bits));
     const int full = full_range(format);
+    const int stretched = range != AVCOL_RANGE_UNSPECIFIED && !is_rgb(format) &&
+                          full != (range == AVCOL_RANGE_JPEG);
     int ret;
 
     frame->width = format->width;
@@ -448,7 +471,8 @@ int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFor
         const int rolled = format->overflow && !alpha &&
                            (chroma ? strength.of[VVI_CHROMA] > 0 :
                             strength.of[VVI_BLACKS] > 0 || strength.of[VVI_WHITES] > 0);
-        const int curved = rolled || ((full || alpha) && depth != source_depth);
+        const int curved = rolled || (stretched && !alpha) ||
+                           ((full || alpha) && depth != source_depth);
         const double codes = codes_per_unit(full || alpha, source_depth, depth);
         /* chroma turns around its grey, which is in the middle at every depth */
         Curve curve = {
@@ -456,6 +480,8 @@ int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFor
             .low.knee = INFINITY, .high.knee = INFINITY,
         };
 
+        if (stretched && !alpha)
+            stretch(&curve, full, chroma, source_depth, depth, unit);
         if (rolled)
             roll_off(&curve, range_of(full, chroma, source_depth), chroma, strength, unit);
 
@@ -471,6 +497,50 @@ int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFor
         }
     }
     return 0;
+}
+
+enum AVPixelFormat vvi_pixels_plain(enum AVPixelFormat pixels)
+{
+    switch (pixels) {
+    case AV_PIX_FMT_YUVJ411P: return AV_PIX_FMT_YUV411P;
+    case AV_PIX_FMT_YUVJ420P: return AV_PIX_FMT_YUV420P;
+    case AV_PIX_FMT_YUVJ422P: return AV_PIX_FMT_YUV422P;
+    case AV_PIX_FMT_YUVJ440P: return AV_PIX_FMT_YUV440P;
+    case AV_PIX_FMT_YUVJ444P: return AV_PIX_FMT_YUV444P;
+    default: return pixels;
+    }
+}
+
+int vvi_is_limited(const VviFormat *format)
+{
+    return !is_rgb(format) && !full_range(format);
+}
+
+/* Compression spills a few values, on fewer than 0.3 % of the worst pictures measured */
+#define SPILL (5 / 256.0)
+#define SPILT_SHARE 100     /* one pixel in that many */
+
+int vvi_goes_beyond(const AVFrame *frame, const VviFormat *format)
+{
+    const Range range = range_of(0, 0, depth_of(format->pixels, 0));
+    const int unit = 1 << UNIT_BITS(16);
+    const int16_t black = (int16_t)((range.black - SPILL) * unit);
+    const int16_t white = (int16_t)((range.white + SPILL) * unit);
+    int16_t *line;
+    int64_t count = 0;
+
+    if (!vvi_packable(format->pixels) || !vvi_is_limited(format))
+        return 0;
+    line = av_malloc_array(frame->width, sizeof(*line));
+    if (!line)
+        return 0;
+    for (int y = 0; y < frame->height; y++) {
+        vvi_unpack_line(frame, 0, y, line, 16, frame->width);
+        for (int x = 0; x < frame->width; x++)
+            count += line[x] < black || line[x] > white;
+    }
+    av_free(line);
+    return count > (int64_t)frame->width * frame->height / SPILT_SHARE;
 }
 
 void vvi_unpack_line(const AVFrame *frame, int component, int y, void *line, int bits, int width)

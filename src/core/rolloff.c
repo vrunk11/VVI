@@ -6,14 +6,11 @@
  */
 #include "rolloff.h"
 
-/* At the whole strength: 1/2 and a little more, so that no rounding brings two levels together */
-#define SLOPE 0.51
-
 VviRolloff vvi_rolloff(double white, double end, double room, double strength)
 {
-    /* a slope that falls evenly from 1 to SLOPE loses half of the difference */
-    const double width = 2 * room / (1 - SLOPE);
-    const double slope = 1 - (1 - SLOPE) * strength;
+    /* a slope that falls evenly from 1 to VVI_LEAST_SLOPE loses half of the difference */
+    const double width = 2 * room / (1 - VVI_LEAST_SLOPE);
+    const double slope = 1 - (1 - VVI_LEAST_SLOPE) * strength;
 
     return (VviRolloff){
         .knee = white - width,

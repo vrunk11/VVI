@@ -23,8 +23,9 @@ Rules:
 - One more than the largest value of the source is `VVI_UNIT32` or `VVI_UNIT64`, and thresholds
   are fractions of it: limited-range black, 16 in 8 bits, is UNIT * 16 / 256. In 32 bits,
   products go through `int64_t`.
-- A step does not clip. One that can make samples brighter than white sets `out->overflow` in
-  `open`, and so does one that goes below black; the output then gets one more bit when it can, and
+- A step does not clip. One that can make samples brighter than white sets `out->overflow` to
+  `VVI_BEYOND` in `open`, or `VVI_NEAR` when it stays within what limited range can write, and so
+  does one that goes below black; the output then gets one more bit when it can, or full range, and
   [rolloff.h](../core/rolloff.h) brings back what is beyond. In 32 bits there is room for twice
   the value of white, and as far below black: a step that could go further stops there.
 - `open` also gets `target`, the format wanted in the end. For each thing that differs from it

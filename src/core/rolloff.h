@@ -11,6 +11,9 @@
    Blacks get less: the eye sees at once a black that turns grey. */
 #define VVI_WHITE_ROOM 0.06
 #define VVI_BLACK_ROOM 0.02
+/* The least slope, at the whole strength: 1/2 and a little more, so that no rounding brings
+   two levels together */
+#define VVI_LEAST_SLOPE 0.51
 /* How far beyond an end a picture must go to need the whole curve, likewise:
    50 values out of 255 */
 #define VVI_WHOLE_BEYOND (50.0 / 255)

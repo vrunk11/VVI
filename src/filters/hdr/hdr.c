@@ -33,8 +33,10 @@ VviColor vvi_hdr_color(const VviHdrSettings *settings, const VviColor *source,
                        enum AVPixelFormat pixels)
 {
     const int rgb = !!(av_pix_fmt_desc_get(pixels)->flags & AV_PIX_FMT_FLAG_RGB);
-    const enum AVColorPrimaries wide = settings->gamut == AVCOL_PRI_BT2020 ?
-                                       AVCOL_PRI_BT2020 : AVCOL_PRI_SMPTE432;
+    const enum AVColorPrimaries p3 = AVCOL_PRI_SMPTE432;
+    const enum AVColorPrimaries shown = vvi_wider_primaries(settings->gamut, source->primaries);
+    const enum AVColorPrimaries wide = vvi_wider_primaries(p3, shown) == p3 ? p3 :
+                                                                              AVCOL_PRI_BT2020;
     const AVColorPrimariesDesc *screen = av_csp_primaries_desc_from_id(wide);
     const AVCIExy points[3] = { screen->prim.r, screen->prim.g, screen->prim.b };
     const int most = (int)ceil(settings->white * pow(BEYOND_WHITE, VVI_SCREEN_GAMMA));
@@ -96,11 +98,10 @@ static int open_hdr(void *opaque, const void *opaque_settings, const VviFormat *
     out->color.chroma_location = target->color.chroma_location;
     out->pixels = vvi_light_pixels(in->pixels);
     /* what was brighter than white has its own light now */
-    out->overflow = 0;
+    out->overflow = VVI_INSIDE;
     if (out->pixels == AV_PIX_FMT_NONE)
         return AVERROR(ENOSYS);
-    vvi_light_mix(state->mix, settings->gamut == AVCOL_PRI_UNSPECIFIED ? vvi_light_primaries(in) :
-                                                                       settings->gamut,
+    vvi_light_mix(state->mix, vvi_wider_primaries(vvi_light_primaries(in), settings->gamut),
                   AVCOL_PRI_BT2020);
     if ((ret = vvi_table_fill(&state->shown, -16, 1, 7, show, &settings->white)) < 0 ||
         (ret = vvi_table_fill(&state->signal, -30, 1, 7, encode, NULL)) < 0)

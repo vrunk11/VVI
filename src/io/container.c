@@ -119,3 +119,42 @@ int vvi_codec_says_fields(enum AVCodecID codec)
         return 0;
     }
 }
+
+int vvi_says_full_range(const AVOutputFormat *container, enum AVCodecID codec)
+{
+    switch (codec) {
+    case AV_CODEC_ID_H264:
+    case AV_CODEC_ID_HEVC:
+    case AV_CODEC_ID_AV1:
+    case AV_CODEC_ID_VP9:
+    case AV_CODEC_ID_MJPEG:
+        return 1;
+    /* always read as limited, whatever the container says */
+    case AV_CODEC_ID_MPEG2VIDEO:
+    case AV_CODEC_ID_PRORES:
+    case AV_CODEC_ID_DNXHD:
+        return 0;
+    default:
+        return !strcmp(container->name, "matroska") || !strcmp(container->name, "webm") ||
+               !strcmp(container->name, "yuv4mpegpipe");
+    }
+}
+
+int vvi_says_primaries(const AVOutputFormat *container, enum AVCodecID codec)
+{
+    static const char *const names[] = { "matroska", "webm", "mov", "mp4" };
+
+    switch (codec) {
+    case AV_CODEC_ID_H264:
+    case AV_CODEC_ID_HEVC:
+    case AV_CODEC_ID_AV1:
+    case AV_CODEC_ID_MPEG2VIDEO:
+    case AV_CODEC_ID_PRORES:
+        return 1;
+    default:
+        for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+            if (!strcmp(container->name, names[i]))
+                return 1;
+        return 0;
+    }
+}

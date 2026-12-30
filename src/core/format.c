@@ -7,6 +7,7 @@
 #include <libavutil/pixdesc.h>
 
 #include "vvi/format.h"
+#include "light.h"
 
 VviColor vvi_color_of(const AVFrame *picture)
 {
@@ -85,8 +86,56 @@ enum AVColorSpace vvi_usual_matrix(const VviFormat *format)
     case AVCOL_PRI_BT709:
         return AVCOL_SPC_BT709;
     default:
-        /* BT.601 for the sizes of PAL and NTSC, BT.709 above */
-        return format->height > 576 ? AVCOL_SPC_BT709 :
+        /* BT.601 for the sizes of PAL and NTSC, BT.709 above, be it only in width: a wide film
+           without its black bars has few lines */
+        return format->height > 576 || format->width > 1024 ? AVCOL_SPC_BT709 :
                format->height > 486 ? AVCOL_SPC_BT470BG : AVCOL_SPC_SMPTE170M;
     }
+}
+
+/* Light itself, and what is left to grade, are not made for a screen */
+static int for_screens(enum AVColorTransferCharacteristic transfer)
+{
+    switch (transfer) {
+    case AVCOL_TRC_SMPTE428:
+    case AVCOL_TRC_LINEAR:
+    case AVCOL_TRC_LOG:
+    case AVCOL_TRC_LOG_SQRT:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+void vvi_color_complete(VviFormat *format)
+{
+    const uint64_t rgb = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL;
+    const enum AVColorPrimaries primaries = vvi_light_primaries(format);
+    VviColor *color = &format->color;
+
+    /* players would guess it from the primaries */
+    if (color->matrix == AVCOL_SPC_UNSPECIFIED)
+        color->matrix = av_pix_fmt_desc_get(format->pixels)->flags & rgb ? AVCOL_SPC_RGB :
+                                                                           vvi_usual_matrix(format);
+    if (color->transfer == AVCOL_TRC_UNSPECIFIED)
+        color->transfer = AVCOL_TRC_BT709;
+    color->primaries = primaries;
+}
+
+int vvi_color_widen(VviFormat *format, enum AVColorPrimaries wide)
+{
+    const AVPixFmtDescriptor *layout = av_pix_fmt_desc_get(format->pixels);
+    const enum AVColorPrimaries own = vvi_light_primaries(format);
+    const int hdr = format->color.transfer == AVCOL_TRC_SMPTE2084 ||
+                    format->color.transfer == AVCOL_TRC_ARIB_STD_B67;
+
+    /* HDR is seldom in what is usual for SDR: nothing is guessed of it */
+    if (hdr && own != format->color.primaries)
+        return 0;
+    if (!layout || (layout->nb_components < 3 && !(layout->flags & AV_PIX_FMT_FLAG_PAL)) ||
+        !for_screens(format->color.transfer) || vvi_wider_primaries(own, wide) == own)
+        return 0;
+    vvi_color_complete(format);
+    format->color.primaries = wide;
+    return 1;
 }

@@ -26,10 +26,10 @@ typedef struct VviStepType {
        of `in`; the step changes what it changes, the colorimetry included.
        `bits` says the size of the samples, and is not the step's to change.
        A step that can make samples darker than black or brighter than white
-       sets out->overflow, one that brings them all back clears it: when it is
-       set at the end, the output gets one more bit when it can, and the ends
-       of its range are rolled off around the pictures that go beyond them,
-       instead of clipped.
+       raises out->overflow, one that brings them all back clears it: when it is
+       set at the end, the output gets one more bit when it can, or full range
+       when that is enough, and the ends of its range are rolled off around the
+       pictures that go beyond them, instead of clipped.
        `target` is the format wanted in the end, `in` itself when nobody wants one. For
        each of vvi_differences() between them, the step is free to do the conversion,
        which it announces in `out`, or to pass the pictures on as they are. Optional. */
@@ -113,6 +113,8 @@ int vvi_chain_open(VviChain *chain, const VviFormat *input, int bits);
 const VviFormat *vvi_chain_format(const VviChain *chain);
 /* The pixels it would give without a target, to choose the depth of the target */
 enum AVPixelFormat vvi_chain_pixels(const VviChain *chain);
+/* Does the target take full range to limited, which has fewer levels at the same depth? */
+int vvi_chain_narrows(const VviChain *chain);
 
 /* Gives them the depth another part of the program needs. What goes beyond black
    and white is brought back all the same; without more bits than the source,

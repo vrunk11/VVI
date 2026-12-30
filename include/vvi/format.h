@@ -36,6 +36,15 @@ typedef struct VviColor {
 /* What the pictures given to a step are: whole ones, or one field of interlaced ones */
 enum VviField { VVI_WHOLE, VVI_TOP, VVI_BOTTOM };
 
+/* How far samples may go beyond black and white. A step only raises it, or sets it back to
+   VVI_INSIDE when it brings them all back. */
+enum VviOverflow {
+    VVI_INSIDE,
+    VVI_NEAR,       /* what limited range can still write, 1 to 254 in 8 bits: the levels that
+                       full range has more of are room enough to bring it back */
+    VVI_BEYOND,     /* anywhere: this takes one more bit */
+};
+
 /* What belongs to a single picture (timestamp, duration, interlacing flags)
    travels in its AVFrame. */
 typedef struct VviFormat {
@@ -44,7 +53,7 @@ typedef struct VviFormat {
        it says the components and their subsampling */
     enum AVPixelFormat pixels;
     int bits;                  /* size of the samples inside the chain, 32 or 64 */
-    int overflow;              /* samples may be darker than black or brighter than white */
+    enum VviOverflow overflow;
     double delay;           /* seconds of pictures that the steps so far hold back */
     AVRational frame_rate;     /* what is said of the pictures, for the encoder and for
                                   screens; only their timestamps place them. 0/1:
@@ -59,6 +68,13 @@ typedef struct VviFormat {
 VviColor vvi_color_of(const AVFrame *picture);
 /* Writes the colorimetry on a picture, whose pixels do not change */
 void vvi_color_apply(const VviColor *color, AVFrame *picture);
+/* Says what the source left unsaid of its primaries, matrix and curve, all three as in SDR */
+void vvi_color_complete(VviFormat *format);
+/* Reads pictures as made for a screen with these primaries: the same numbers, shown more
+   saturated. The matrix and the curve that the source left unsaid are said too.
+   Returns 0 when nothing changes: light, pictures without colour, or already as wide. */
+int vvi_color_widen(VviFormat *format, enum AVColorPrimaries wide);
+
 /* What a format still has to become another one */
 enum {
     VVI_LAYOUT = 1,     /* components and their subsampling, alpha, place of chroma */

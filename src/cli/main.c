@@ -43,6 +43,9 @@ static void usage(FILE *out)
           "  -depth BITS    bits per sample of the output, 8 to 16 (default: like the source,\n"
           "                 with the fewest more that keep what processing\n"
           "                 puts beyond black and white)\n"
+          "  -range NAME    limited or full, whatever the source has: the pictures are brought\n"
+          "                 to it (default: like the source, or full when that keeps what\n"
+          "                 goes beyond black and white)\n"
           "  -hdr           make HDR10 of an SDR source, that looks as it does on an SDR\n"
           "                 television; in 10 bits at least; -crf 18 gives the HEVC they play\n"
           "  -sdr           make SDR of an HDR source, as saturated as what is made in SDR;\n"
@@ -50,9 +53,13 @@ static void usage(FILE *out)
           "  -white NITS    how bright the SDR white is, 1 to 4000: with -hdr, more is\n"
           "                 brighter (default: 400); with -sdr, more is darker and presses\n"
           "                 highlights less (default: 203)\n"
-          "  -gamut NAME    with -hdr, its saturation: source (faithful), p3 (as televisions\n"
-          "                 stretch SDR) or bt2020 (the most) (default: p3); with -sdr the\n"
-          "                 same names undo that, and are duller (default: source)\n"
+          "  -gamut NAME    saturation: source (faithful), p3 (as televisions stretch\n"
+          "                 it) or bt2020 (the most) (default: p3); the file says it, the\n"
+          "                 pictures stay as they are; with -hdr it is written in them;\n"
+          "                 a source with wider primaries always keeps them\n"
+          "  -use-primary   keep the look of the primaries of the source; with -gamut p3 or\n"
+          "                 bt2020, the pictures are converted to these by FFmpeg, with 2\n"
+          "                 more bits\n"
           "  -window SECONDS\n"
           "                 length of the smooth change around pictures that go beyond\n"
           "                 black or white, 1 to 60 (default: by picture size, 10 up\n"
@@ -91,6 +98,7 @@ static const struct ValueOption {
     { "-cadence", offsetof(VviOptions, cadence) },
     { "-fallback", offsetof(VviOptions, fallback) },
     { "-gamut",  offsetof(VviOptions, gamut) },
+    { "-range",  offsetof(VviOptions, range) },
 };
 
 /* Field the value of this option goes to, NULL when it is not one of them */
@@ -210,6 +218,10 @@ static int run(int argc, char **argv)
             options.overwrite = 1;
             continue;
         }
+        if (!strcmp(argument, "-use-primary")) {
+            options.use_primary = 1;
+            continue;
+        }
         if (!strcmp(argument, "-hdr") || !strcmp(argument, "-sdr")) {
             *(argument[1] == 'h' ? &options.hdr : &options.sdr) = 1;
             continue;
@@ -245,12 +257,17 @@ static int run(int argc, char **argv)
     if (options.fallback && !vvi_fallback_valid(options.fallback))
         return wrong("not stop, original, mkv, force, lossless, lossy or convert: ",
                      options.fallback);
+    if (options.range && !vvi_range_valid(options.range))
+        return wrong("neither limited nor full: ", options.range);
     if (options.gamut && !vvi_gamut_valid(options.gamut))
         return wrong("not source, p3 or bt2020: ", options.gamut);
+    if (options.use_primary && options.gamut && (options.hdr || options.sdr))
+        return wrong("-use-primary keeps the look of the source, -hdr and -sdr do it without "
+                     "-gamut", "");
     if (options.hdr && options.sdr)
         return wrong("-hdr and -sdr are the opposite of each other", "");
-    if (!options.hdr && !options.sdr && (options.white || options.gamut))
-        return wrong("-white and -gamut need -hdr or -sdr", "");
+    if (!options.hdr && !options.sdr && options.white)
+        return wrong("-white needs -hdr or -sdr", "");
     if (options.container &&
         vvi_container_extension(options.container, extension, sizeof(extension)) < 0)
         return wrong("no such format: ", options.container);

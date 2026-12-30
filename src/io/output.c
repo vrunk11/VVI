@@ -375,6 +375,24 @@ static int complete_picture(VviOutput *output, AVPacket *packet)
     return 1;
 }
 
+/* A damaged picture that the filter cannot read goes as it is, like without the filter */
+static int label_picture(VviOutput *output, AVPacket *packet)
+{
+    AVPacket *original = av_packet_clone(packet);
+    int ret;
+
+    if (!original)
+        return AVERROR(ENOMEM);
+    if ((ret = av_bsf_send_packet(output->label, packet)) < 0 ||
+        (ret = av_bsf_receive_packet(output->label, packet)) < 0) {
+        av_bsf_flush(output->label);
+        av_packet_unref(packet);
+        av_packet_move_ref(packet, original);
+    }
+    av_packet_free(&original);
+    return ret == AVERROR(ENOMEM) ? ret : 0;
+}
+
 static int write_copy(VviOutput *output, AVPacket *packet)
 {
     const VviInput *input = output->input;
@@ -394,6 +412,8 @@ static int write_copy(VviOutput *output, AVPacket *packet)
         /* one picture gives one picture */
         if (output->layout && ((ret = av_bsf_send_packet(output->layout, packet)) < 0 ||
                                (ret = av_bsf_receive_packet(output->layout, packet)) < 0))
+            return ret;
+        if (output->label && (ret = label_picture(output, packet)) < 0)
             return ret;
     }
     if (output->sounds[index])
@@ -579,28 +599,77 @@ int vvi_output_can_copy_video(const VviOutput *output)
            (!video->video_delay && !vvi_input_is_variable(output->input));
 }
 
+/* Passes the copied pictures through a filter, whose name may be followed by options */
+static int open_filter(VviOutput *output, const char *name, AVRational unit, AVBSFContext **filter)
+{
+    AVCodecParameters *video = output->video->codecpar;
+    int ret = av_bsf_list_parse_str(name, filter);
+
+    if (ret < 0 || (ret = avcodec_parameters_copy((*filter)->par_in, video)) < 0)
+        return ret;
+    (*filter)->time_base_in = unit;
+    if ((ret = av_bsf_init(*filter)) < 0)
+        return ret;
+    return avcodec_parameters_copy(video, (*filter)->par_out);
+}
+
 /* Matroska and MP4 give the length of each part of an H.264 picture, AVI wants a mark
    before it. The parts are the same. */
 static int open_layout(VviOutput *output, const AVStream *source)
 {
-    const AVBitStreamFilter *filter = av_bsf_get_by_name("h264_mp4toannexb");
-    int ret;
-
     if (source->codecpar->codec_id != AV_CODEC_ID_H264 ||
         strcmp(output->format->oformat->name, "avi") != 0)
         return 0;
-    if (!filter)
-        return AVERROR_BSF_NOT_FOUND;
-    if ((ret = av_bsf_alloc(filter, &output->layout)) < 0 ||
-        (ret = avcodec_parameters_copy(output->layout->par_in, source->codecpar)) < 0)
-        return ret;
-    output->layout->time_base_in = source->time_base;
-    if ((ret = av_bsf_init(output->layout)) < 0)
-        return ret;
-    return avcodec_parameters_copy(output->video->codecpar, output->layout->par_out);
+    return open_filter(output, "h264_mp4toannexb", source->time_base, &output->layout);
 }
 
-int vvi_output_start_copy(VviOutput *output)
+/* Players believe the video before the container: both say it, where the video can */
+static int open_label(VviOutput *output, const AVStream *source, const VviColor *color)
+{
+    AVCodecParameters *video = output->video->codecpar;
+    enum AVColorSpace matrix = color->matrix;
+    const char *filter = NULL, *spelling = "colour_primaries=%d:transfer_characteristics=%d:"
+                                           "matrix_coefficients=%d";
+    char options[128], name[160];
+    int ret;
+
+    switch (video->codec_id) {
+    case AV_CODEC_ID_H264:
+        filter = "h264_metadata";
+        break;
+    case AV_CODEC_ID_HEVC:
+        filter = "hevc_metadata";
+        break;
+    case AV_CODEC_ID_MPEG2VIDEO:
+        filter = "mpeg2_metadata";
+        break;
+    case AV_CODEC_ID_AV1:
+        filter = "av1_metadata";
+        spelling = "color_primaries=%d:transfer_characteristics=%d:matrix_coefficients=%d";
+        break;
+    case AV_CODEC_ID_PRORES:
+        filter = "prores_metadata";
+        spelling = "color_primaries=%d:color_trc=%d:colorspace=%d";
+        /* the same numbers, under the only name it has for them */
+        if (matrix == AVCOL_SPC_BT470BG)
+            matrix = AVCOL_SPC_SMPTE170M;
+        break;
+    default:
+        break;
+    }
+    if (filter) {
+        snprintf(options, sizeof(options), spelling, color->primaries, color->transfer, matrix);
+        snprintf(name, sizeof(name), "%s=%s", filter, options);
+        if ((ret = open_filter(output, name, source->time_base, &output->label)) < 0)
+            return ret;
+    }
+    video->color_primaries = color->primaries;
+    video->color_trc = color->transfer;
+    video->color_space = matrix;
+    return 0;
+}
+
+int vvi_output_start_copy(VviOutput *output, const VviColor *color)
 {
     const VviInput *input = output->input;
     AVStream *source = input->format->streams[input->video];
@@ -610,7 +679,8 @@ int vvi_output_start_copy(VviOutput *output)
     unsigned tag = 0;
     int ret = avcodec_parameters_copy(video->codecpar, source->codecpar);
 
-    if (ret < 0 || (ret = open_layout(output, source)) < 0)
+    if (ret < 0 || (ret = open_layout(output, source)) < 0 ||
+        (color && (ret = open_label(output, source, color)) < 0))
         return ret;
     /* the name of the codec stays if it means the same there */
     if (av_codec_get_id(container->codec_tag, source->codecpar->codec_tag) !=
@@ -670,6 +740,7 @@ void vvi_output_close(VviOutput *output)
     av_freep(&output->sounds);
     av_freep(&output->still);
     av_bsf_free(&output->layout);
+    av_bsf_free(&output->label);
     av_freep(&output->map);
     av_freep(&output->last_dts);
     av_packet_free(&output->packet);

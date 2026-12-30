@@ -156,8 +156,28 @@ transcode(1 "does not take 4:2:0, 14 bits.*-fallback convert" ${hdr}.12.mkv ${hd
 transcode(1 "does not take 4:2:0, 14 bits.*-fallback mkv" ${hdr}.12.mkv ${hdr}.b.ts -y -sdr)
 transcode(0 "written to ${hdr}.b.mkv with ffv1" ${hdr}.12.mkv ${hdr}.b.ts -y -sdr -fallback mkv)
 transcode(1 "does not say that it is in HDR" ${input} ${hdr}.b.mkv -y -sdr)
+# it keeps the primaries of the source, BT.2020 here, also when narrower ones are asked for
+transcode(0 "written" ${hdr}.mkv ${hdr}.b.mkv -y -sdr)
+transcode(0 "bt2020 changes nothing" ${hdr}.b.mkv ${hdr}.c.mkv -y -gamut bt2020)
+transcode(0 "written" ${hdr}.mkv ${hdr}.b.mkv -y -sdr -gamut p3)
+transcode(0 "bt2020 changes nothing" ${hdr}.b.mkv ${hdr}.c.mkv -y -gamut bt2020)
+# the same pictures in a file that cannot say it
+transcode(0 "are written without saying it.*with ffv1" ${hdr}.mkv ${hdr}.b.avi -y -sdr -c:v ffv1)
+# the look of the source in other primaries: the pictures are converted, and not copied
+transcode(0 "converted to p3.*with" ${input} ${hdr}.b.mkv -y -use-primary -gamut p3)
+transcode(0 "p3 changes nothing" ${hdr}.b.mkv ${hdr}.c.mkv -y -gamut p3)
 transcode(0 "warning: HDR in 8 bits" ${input} ${hdr}.b.mkv -y -hdr -depth 8 -c:v libx264)
 transcode(0 "with libx264" ${input} ${hdr}.b.mp4 -y -hdr -white 200 -gamut source -c:v libx264)
+
+# SDR is said to be P3 by default, once, in a file that can say it
+transcode(0 "shown as p3.*copied" ${input} ${hdr}.b.mkv -y)
+transcode(0 "^[^p]*vvi: ${pictures} pictures written.*copied" ${hdr}.b.mkv ${hdr}.c.mkv -y)
+transcode(0 "shown as bt2020.*copied" ${hdr}.b.mkv ${hdr}.c.mkv -y -gamut bt2020)
+transcode(0 "-gamut p3 changes nothing.*copied" ${hdr}.c.mkv ${hdr}.d.mkv -y -gamut p3)
+transcode(0 "^[^p]*vvi: ${pictures} pictures written.*copied" ${input} ${hdr}.d.mkv -y -use-primary)
+transcode(0 "shown as p3.*with libx264" ${input} ${hdr}.b.mp4 -y -c:v libx264 -preset ultrafast)
+transcode(0 "cannot say how saturated.*with ffv1" ${input} ${hdr}.b.avi -y -c:v ffv1)
+transcode(1 "cannot say how saturated.*-fallback mkv" ${input} ${hdr}.b.avi -y -c:v ffv1 -gamut p3)
 
 # timestamps that restart in the middle of a stream, as on DVD, are repaired
 set(part ${WORK}/transcode-part.ts)

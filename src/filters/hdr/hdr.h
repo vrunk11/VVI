@@ -13,7 +13,8 @@ typedef struct VviHdrSettings {
     double white;                   /* light of the white of the source, in cd/m2 */
     /* What the colours of the source are taken for. Televisions stretch SDR to the colours
        they have, but show HDR as it is written: the stretch is written, then.
-       AVCOL_PRI_UNSPECIFIED: no stretch, the primaries of the source. */
+       AVCOL_PRI_UNSPECIFIED: no stretch, the primaries of the source, which are also kept when
+       they are wider. */
     enum AVColorPrimaries gamut;
 } VviHdrSettings;
 

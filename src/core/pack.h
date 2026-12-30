@@ -26,9 +26,17 @@ VviPicture *vvi_unpack(const AVFrame *frame, const VviFormat *format);
    says the depth they had: full-range white is all ones at every depth, which
    a shift alone does not give. When format->overflow is set, the ends of the
    range are rolled off by `strength` before that, whatever the depth. Otherwise,
-   or where it is 0, what is out of range is clipped and the rest is kept. */
+   or where it is 0, what is out of range is clipped and the rest is kept. YUV goes to `range`
+   in the same rounding, black to black and white to white; unspecified: it keeps its own. */
 int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFormat source,
-             VviStrength strength, AVFrame *frame);
+             VviStrength strength, enum AVColorRange range, AVFrame *frame);
+
+/* "yuvj420p" is an old name of yuv420p, that also says full range */
+enum AVPixelFormat vvi_pixels_plain(enum AVPixelFormat pixels);
+/* YUV that leaves room beyond black and white */
+int vvi_is_limited(const VviFormat *format);
+/* Does this picture use that room? More than what compression spills there. */
+int vvi_goes_beyond(const AVFrame *frame, const VviFormat *format);
 
 /* What a picture needs, from the values that go the furthest */
 VviStrength vvi_strength_needed(const VviPicture *picture, const VviFormat *format,
