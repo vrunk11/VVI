@@ -28,16 +28,21 @@ add_library(libvvi STATIC
     src/core/fifo.c
     src/core/format.c
     src/core/light.c
+    src/core/memory.c
+    src/core/overshoot.c
     src/core/pack.c
     src/core/parallel.c
     src/core/picture.c
     src/core/rolloff.c
     src/core/cadence.c
+    src/core/thread.c
     src/core/transcode.c
     src/core/version.c
     src/core/window.c
     src/filters/hdr/hdr.c
+    src/filters/boost/boost.c
     src/filters/sdr/sdr.c
+    src/io/codec_thread.c
     src/io/container.c
     src/io/encoder.c
     src/io/fallback.c
@@ -84,7 +89,7 @@ include(CTest)
 if(BUILD_TESTING)
     # tests/unit/test_<name>.c
     foreach(name IN ITEMS version fifo chain timeline rolloff window pack encoder cadence sound
-            pixels chroma combine hdr sdr)
+            pixels chroma combine hdr boost sdr)
         add_executable(test_${name} tests/unit/test_${name}.c)
         target_link_libraries(test_${name} PRIVATE libvvi)
         add_test(NAME ${name} COMMAND test_${name})
@@ -96,6 +101,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_follow PRIVATE libvvi)
     add_test(NAME follow COMMAND test_follow ${CMAKE_BINARY_DIR}/follow)
     set_tests_properties(follow PROPERTIES LABELS functional)
+
+    add_executable(test_crop tests/test_crop.c)
+    target_link_libraries(test_crop PRIVATE libvvi)
+    add_test(NAME crop COMMAND test_crop ${CMAKE_BINARY_DIR}/crop)
+    set_tests_properties(crop PROPERTIES LABELS functional)
 
     add_test(NAME cli_exit_codes
         COMMAND ${CMAKE_COMMAND} -DVVI=$<TARGET_FILE:vvi>

@@ -4,66 +4,81 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: 2026 vrunk11
  */
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <pthread.h>
-#endif
-
 #include <libavutil/common.h>
 #include <libavutil/cpu.h>
 
 #include "parallel.h"
+#include "thread.h"
 
-typedef struct Share {
+/* One work at a time. Whoever is free takes the next part, the caller too: a thread that is slow
+   to wake up delays nobody. */
+static struct Pool {
+    VviLock lock;
+    VviSignal ready;        /* there are parts to take, or the threads have to end */
+    VviSignal done;         /* the last part is */
     VviPart work;
     void *context;
-    int part, parts;
-} Share;
+    int parts, taken, finished;
+    int busy;
+    int closing;
+    VviThread threads[VVI_MOST_THREADS];
+    int count;
+} pool = { .lock = VVI_LOCK_INIT, .ready = VVI_SIGNAL_INIT, .done = VVI_SIGNAL_INIT };
 
-#ifdef _WIN32
-typedef HANDLE Thread;
+/* Those who opened the pool; `door` is held while the threads start or end */
+static VviLock door = VVI_LOCK_INIT;
+static int users;
 
-static DWORD WINAPI enter(void *opaque)
+/* Does parts until none is left to take. The pool is locked before and after. */
+static void take_parts(void)
 {
-    const Share *share = opaque;
+    while (pool.taken < pool.parts) {
+        const int part = pool.taken++;
 
-    share->work(share->context, share->part, share->parts);
-    return 0;
+        vvi_unlock(&pool.lock);
+        pool.work(pool.context, part, pool.parts);
+        vvi_lock(&pool.lock);
+        if (++pool.finished == pool.parts)
+            vvi_wake(&pool.done);
+    }
 }
 
-static int start(Thread *thread, Share *share)
+static void serve(void *unused)
 {
-    *thread = CreateThread(NULL, 0, enter, share, 0, NULL);
-    return *thread != NULL;
+    (void)unused;
+    vvi_lock(&pool.lock);
+    while (!pool.closing) {
+        take_parts();
+        if (!pool.closing)
+            vvi_wait(&pool.ready, &pool.lock);
+    }
+    vvi_unlock(&pool.lock);
 }
 
-static void wait_for(Thread thread)
+void vvi_parallel_open(void)
 {
-    WaitForSingleObject(thread, INFINITE);
-    CloseHandle(thread);
-}
-#else
-typedef pthread_t Thread;
-
-static void *enter(void *opaque)
-{
-    const Share *share = opaque;
-
-    share->work(share->context, share->part, share->parts);
-    return NULL;
+    vvi_lock(&door);
+    if (!users++)
+        while (pool.count < vvi_parallel_parts() - 1 &&
+               vvi_thread_start(&pool.threads[pool.count], serve, NULL))
+            pool.count++;
+    vvi_unlock(&door);
 }
 
-static int start(Thread *thread, Share *share)
+void vvi_parallel_close(void)
 {
-    return !pthread_create(thread, NULL, enter, share);
+    vvi_lock(&door);
+    if (!--users) {
+        vvi_lock(&pool.lock);
+        pool.closing = 1;
+        vvi_wake(&pool.ready);
+        vvi_unlock(&pool.lock);
+        while (pool.count)
+            vvi_thread_join(pool.threads[--pool.count]);
+        pool.closing = 0;
+    }
+    vvi_unlock(&door);
 }
-
-static void wait_for(Thread thread)
-{
-    pthread_join(thread, NULL);
-}
-#endif
 
 int vvi_parallel_parts(void)
 {
@@ -72,20 +87,50 @@ int vvi_parallel_parts(void)
 
 void vvi_parallel(VviPart work, void *context, int parts)
 {
-    Share shares[VVI_MOST_THREADS];
-    Thread threads[VVI_MOST_THREADS];
-    int started[VVI_MOST_THREADS] = { 0 };
+    int busy;
 
-    parts = av_clip(parts, 1, VVI_MOST_THREADS);
-    for (int i = 1; i < parts; i++) {
-        shares[i] = (Share){ work, context, i, parts };
-        started[i] = start(&threads[i], &shares[i]);
+    vvi_lock(&pool.lock);
+    /* another chain is at work, or this is a part of one */
+    busy = pool.busy;
+    if (!busy) {
+        pool.busy = 1;
+        pool.work = work;
+        pool.context = context;
+        pool.parts = parts;
+        pool.taken = pool.finished = 0;
+        vvi_wake(&pool.ready);
+        take_parts();
+        while (pool.finished < parts)
+            vvi_wait(&pool.done, &pool.lock);
+        pool.parts = pool.taken = pool.busy = 0;
     }
-    work(context, 0, parts);
-    for (int i = 1; i < parts; i++) {
-        if (started[i])
-            wait_for(threads[i]);
-        else
-            work(context, i, parts);
+    vvi_unlock(&pool.lock);
+    for (int part = 0; busy && part < parts; part++)
+        work(context, part, parts);
+}
+
+typedef struct Lines {
+    const VviPicture *shape;
+    VviLineWork work;
+    void *context;
+} Lines;
+
+static void do_lines(void *opaque, int part, int parts)
+{
+    const Lines *lines = opaque;
+
+    for (int i = 0; i < lines->shape->count; i++) {
+        const int height = lines->shape->planes[i].height;
+
+        for (int y = vvi_part_start(height, part, parts);
+             y < vvi_part_start(height, part + 1, parts); y++)
+            lines->work(lines->context, part, i, y);
     }
+}
+
+void vvi_parallel_lines(const VviPicture *shape, VviLineWork work, void *context)
+{
+    Lines lines = { shape, work, context };
+
+    vvi_parallel(do_lines, &lines, vvi_parallel_parts());
 }

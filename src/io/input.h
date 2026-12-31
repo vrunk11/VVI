@@ -23,6 +23,11 @@ typedef struct VviInput {
     int64_t last_pts;       /* of the last one, once there is one */
     int64_t damaged;        /* packets the decoder refused */
     int fields_reported;    /* said once */
+    int rows;               /* that cropping keeps together: 2 with fields; 0: not known yet */
+    uint32_t hidden[4];     /* edges of the last picture that are not to be shown: top, bottom,
+                               left, right */
+    int keeps_hidden;       /* they stay in the pictures */
+    AVRational aspect;      /* shape of the picture on screen, whatever the source says; 0: that */
     VviTimeline timeline;
 } VviInput;
 
@@ -42,6 +47,14 @@ int vvi_input_send(VviInput *input, const AVPacket *packet);
    packet, AVERROR_EOF when it is drained, or another error. */
 int vvi_input_receive(VviInput *input, AVFrame *frame);
 
+/* Does the last picture have edges that are not to be shown? */
+int vvi_input_hides(const VviInput *input);
+/* Does the container hide some, whatever the video says? */
+int vvi_input_container_hides(const VviInput *input);
+/* Finds the edges of the first picture without moving in the input: it is opened once more.
+   Returns 0 or an AVERROR. */
+int vvi_input_find_hidden(const VviInput *input, uint32_t edges[4]);
+
 /* Pictures per second the source says it has; 0/1 when it does not */
 AVRational vvi_input_rate(const VviInput *input);
 /* The rate the timestamps are made of: the one above, or, when the rate changes on
@@ -51,6 +64,10 @@ AVRational vvi_input_base_rate(const VviInput *input);
 int vvi_input_is_variable(const VviInput *input);
 /* Format of the decoded pictures, from the first of them */
 VviFormat vvi_input_format(const VviInput *input, const AVFrame *frame);
+
+/* The shape of a pixel of the source, 0/1 when unknown, as far as is known before the first
+   picture */
+AVRational vvi_input_pixel_shape(const VviInput *input);
 
 /* How the fields are woven, as far as is known before the first picture */
 enum AVFieldOrder vvi_input_field_order(const VviInput *input);

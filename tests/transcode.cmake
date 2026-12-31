@@ -51,6 +51,19 @@ transcode(0 "with libx264" ${input} ${first} -y -c:v libx264 -preset ultrafast)
 transcode(0 "copied" ${first} ${second}.avi -y)
 transcode(1 "copy leaves the pictures" ${first} ${second} -y -c:v copy -crf 20)
 transcode(0 "written" ${first} ${second} -y -preset ultrafast)
+# to another program: nothing is said but the video, and no file is called "-"
+execute_process(COMMAND ${VVI} ${first} - WORKING_DIRECTORY ${WORK}
+                OUTPUT_FILE ${second}.piped.mkv RESULT_VARIABLE result ERROR_VARIABLE errors)
+if(result OR NOT errors MATCHES "written to pipe:1, copied" OR EXISTS ${WORK}/-)
+    message(FATAL_ERROR "vvi to a pipe: ${result}\n${errors}")
+endif()
+# what is encoded on the way is for a player
+execute_process(COMMAND ${VVI} ${first} - -depth 10 OUTPUT_FILE ${second}.piped.mkv
+                RESULT_VARIABLE result ERROR_VARIABLE errors)
+if(result OR NOT errors MATCHES "written to pipe:1 with libx264")
+    message(FATAL_ERROR "vvi to a player: ${result}\n${errors}")
+endif()
+transcode(0 "30 pictures written.*copied" ${second}.piped.mkv ${second}.b.mkv -y)
 # another depth
 transcode(0 "with libx264" ${input} ${first} -y -c:v libx264 -preset ultrafast -depth 10)
 transcode(0 "with ffv1" ${input} ${first} -y -c:v ffv1 -depth 9 -precision 64)
@@ -58,6 +71,20 @@ transcode(1 "does not take 4:2:0, 12 bits.*is 4:2:0, 10 bits.*-fallback convert"
           -y -c:v libx264 -depth 12)
 transcode(0 "with some loss.*with libx264" ${input} ${second} -y -c:v libx264 -depth 12
           -fallback convert)
+# another pixel format, in the lossless codec of the source, and then the same: nothing is left to change
+foreach(pixels yuv422p10 yuv444p gbrp gbrp12 gray yuv420p16)
+    transcode(0 "written.*with rawvideo" ${input} ${first} -y -pix_fmt ${pixels})
+    transcode(0 "copied" ${first} ${second}.mkv -y -pix_fmt ${pixels})
+endforeach()
+transcode(0 "with rawvideo" ${input} ${first} -y -pix_fmt yuv444p10)
+transcode(0 "with rawvideo" ${first} ${second}.mkv -y -pix_fmt yuv420p)
+transcode(0 "ffv1 does not take nv12, it gets yuv420p" ${input} ${first} -y -c:v ffv1 -pix_fmt nv12)
+transcode(0 "with libx264" ${input} ${first} -y -c:v libx264 -pix_fmt nv12)
+transcode(1 "does not take 4:4:4, 12 bits.*-fallback convert" ${input} ${second}
+          -y -c:v libx264 -pix_fmt yuv444p12)
+transcode(1 "copy leaves the pictures" ${input} ${second} -y -c:v copy -pix_fmt yuv444p)
+transcode(0 "warning: HDR in 8 bits" ${input} ${first} -y -hdr -pix_fmt yuv444p)
+transcode(0 "with rawvideo" ${input} ${first} -y -hdr -pix_fmt yuv422p12)
 # colours the encoder does not have: better ones, or worse ones if the user accepts them
 string(REPEAT "A" 8192 picture)
 foreach(layout IN ITEMS 422 411)
@@ -136,6 +163,13 @@ transcode(0 "written to ${woven}.mkv with libx265" ${woven}.y4m ${woven}.ts -y -
 transcode(1 "neither hevc nor mpegts can say" ${woven}.mkv ${woven}.b.ts -y)
 transcode(0 "copied" ${woven}.mkv ${woven}.c.mkv -y)
 
+# another shape is only said, and has to be
+transcode(0 "copied" ${second}.b.mkv ${second}.shape.ts -y -aspect 16:9)
+transcode(0 "with ffv1" ${second}.b.mkv ${second}.shape.mkv -y -aspect 2.39 -depth 10)
+transcode(0 "with mpeg4" ${input} ${second}.shape.mkv -y -c:v mpeg4)
+transcode(1 "neither mpeg4 nor mpegts can say.*-fallback mkv" ${second}.shape.mkv
+          ${second}.shape.ts -y -aspect 16/9)
+
 # HDR10 of an SDR source: 10 bits, in HEVC; not of an HDR one, nor quietly in 8 bits
 set(hdr ${WORK}/transcode-hdr)
 transcode(0 "with libx265" ${input} ${hdr}.mkv -y -hdr -preset ultrafast)
@@ -163,20 +197,41 @@ transcode(0 "written" ${hdr}.mkv ${hdr}.b.mkv -y -sdr -gamut p3)
 transcode(0 "bt2020 changes nothing" ${hdr}.b.mkv ${hdr}.c.mkv -y -gamut bt2020)
 # the same pictures in a file that cannot say it
 transcode(0 "are written without saying it.*with ffv1" ${hdr}.mkv ${hdr}.b.avi -y -sdr -c:v ffv1)
-# the look of the source in other primaries: the pictures are converted, and not copied
-transcode(0 "converted to p3.*with" ${input} ${hdr}.b.mkv -y -use-primary -gamut p3)
-transcode(0 "p3 changes nothing" ${hdr}.b.mkv ${hdr}.c.mkv -y -gamut p3)
+# more saturated: the pictures are converted, and not copied
+foreach(profile low medium high 1 2 3)
+    transcode(0 "^[^:]*vvi: ${pictures} pictures written.*with" ${input} ${hdr}.b.mkv -y -boost ${profile})
+    transcode(0 "boost changes nothing.*copied" ${hdr}.b.mkv ${hdr}.c.mkv -y -boost ${profile})
+endforeach()
+foreach(profile none 0)
+    transcode(0 "^[^:]*vvi: ${pictures} pictures written.*copied" ${input} ${hdr}.b.mkv -y -boost ${profile})
+endforeach()
+
+# darker than black, which 9 bits hold: the bits of -boost are enough for it, in the same subsampling
+string(REPEAT "\t" 4096 picture)
+string(REPEAT "~" 2048 chroma)
+set(dark ${WORK}/transcode-dark)
+file(WRITE ${dark}.y4m "YUV4MPEG2 W64 H64 F25:1 Ip A1:1 C420mpeg2\nFRAME\n${picture}${chroma}")
+transcode(0 "9 bits in the output" ${dark}.y4m ${dark}.mkv -y -c:v ffv1 -range limited)
+transcode(0 "written" ${dark}.y4m ${dark}.mkv -y -c:v ffv1 -range limited -boost medium)
+transcode(0 "copied" ${dark}.mkv ${dark}.b.mkv -y -pix_fmt yuv420p10)
+# and without a range asked for, the overshoot is back before the boost: no full range is needed
+transcode(0 "^[^:]*vvi: 1 pictures written" ${dark}.y4m ${dark}.mkv -y -c:v ffv1 -boost medium)
+transcode(0 "copied" ${dark}.mkv ${dark}.b.mkv -y -pix_fmt yuv420p10)
+transcode(0 "boost changes nothing.*copied" ${hdr}.mkv ${hdr}.b.mkv -y -boost medium)
+# the colours first, then the light
+transcode(0 "written" ${input} ${hdr}.b.mkv -y -boost medium -hdr -pix_fmt yuv420p12)
+transcode(1 "HDR already" ${hdr}.b.mkv ${hdr}.c.mkv -y -hdr)
+transcode(0 "boost changes nothing.*written" ${hdr}.b.mkv ${hdr}.c.mkv -y -boost medium -sdr)
 transcode(0 "warning: HDR in 8 bits" ${input} ${hdr}.b.mkv -y -hdr -depth 8 -c:v libx264)
 transcode(0 "with libx264" ${input} ${hdr}.b.mp4 -y -hdr -white 200 -gamut source -c:v libx264)
 
-# SDR is said to be P3 by default, once, in a file that can say it
-transcode(0 "shown as p3.*copied" ${input} ${hdr}.b.mkv -y)
+# the primaries stay those of the source, or are said to be others, once, in a file that can say it
+transcode(0 "^[^:]*vvi: ${pictures} pictures written.*copied" ${input} ${hdr}.b.mkv -y)
+transcode(0 "shown as p3.*copied" ${input} ${hdr}.b.mkv -y -gamut p3)
 transcode(0 "^[^p]*vvi: ${pictures} pictures written.*copied" ${hdr}.b.mkv ${hdr}.c.mkv -y)
 transcode(0 "shown as bt2020.*copied" ${hdr}.b.mkv ${hdr}.c.mkv -y -gamut bt2020)
 transcode(0 "-gamut p3 changes nothing.*copied" ${hdr}.c.mkv ${hdr}.d.mkv -y -gamut p3)
-transcode(0 "^[^p]*vvi: ${pictures} pictures written.*copied" ${input} ${hdr}.d.mkv -y -use-primary)
-transcode(0 "shown as p3.*with libx264" ${input} ${hdr}.b.mp4 -y -c:v libx264 -preset ultrafast)
-transcode(0 "cannot say how saturated.*with ffv1" ${input} ${hdr}.b.avi -y -c:v ffv1)
+transcode(0 "shown as p3.*with libx264" ${input} ${hdr}.b.mp4 -y -c:v libx264 -preset ultrafast -gamut p3)
 transcode(1 "cannot say how saturated.*-fallback mkv" ${input} ${hdr}.b.avi -y -c:v ffv1 -gamut p3)
 
 # timestamps that restart in the middle of a stream, as on DVD, are repaired

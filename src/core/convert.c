@@ -9,6 +9,7 @@
 #include <libswscale/swscale.h>
 
 #include "convert.h"
+#include "memory.h"
 
 struct VviConvert {
     struct SwsContext *scaler;
@@ -88,7 +89,7 @@ int vvi_convert(VviConvert *convert, AVFrame *picture)
         hide_equal(made, picture);
         place_chroma(made);
         place_chroma(picture);
-        ret = av_frame_get_buffer(made, 0);
+        ret = vvi_frame_get_buffer(made);
     }
     if (ret >= 0)
         ret = sws_scale_frame(convert->scaler, made, picture);

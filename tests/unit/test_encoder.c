@@ -199,6 +199,24 @@ static int choice(enum AVCodecID source, enum AVPixelFormat pixels, const char *
     return 0;
 }
 
+/* Lossless, for a player that waits */
+static int playback(enum AVPixelFormat pixels, int width, int height, int interlaced,
+                    const char *expected)
+{
+    const VviOptions options = { .lossless = 1, .playback = 1 };
+    const VviSource source = { AV_CODEC_ID_MPEG2VIDEO, width, height, interlaced };
+    const VviEncoderChoice choice = vvi_encoder_choose(&options, pixels, &source,
+                                                       av_guess_format("matroska", NULL, NULL));
+
+    if (!choice.codec || choice.match.loss || strcmp(choice.codec->name, expected)) {
+        fprintf(stderr, "%s %dx%d%s to a player: %s instead of %s\n", av_get_pix_fmt_name(pixels),
+                width, height, interlaced ? " interlaced" : "",
+                choice.codec ? choice.codec->name : "nothing", expected);
+        return 1;
+    }
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -219,6 +237,11 @@ int main(void)
     failures += choice(AV_CODEC_ID_V210, AV_PIX_FMT_YUV422P10, "matroska", "v210");
     failures += choice(AV_CODEC_ID_HUFFYUV, AV_PIX_FMT_YUV422P, "matroska", "huffyuv");
     failures += choice(AV_CODEC_ID_FFV1, AV_PIX_FMT_YUV420P, "matroska", "ffv1");
+    failures += playback(AV_PIX_FMT_YUV420P10, 720, 576, 1, "libx264");
+    failures += playback(AV_PIX_FMT_YUV420P12, 3840, 2160, 0, "libx265");
+    failures += playback(AV_PIX_FMT_YUV420P12, 720, 576, 1, "ffv1");
+    failures += playback(AV_PIX_FMT_YUV420P, 719, 576, 0, "ffv1");
+    failures += playback(AV_PIX_FMT_YUV422P16, 720, 576, 0, "ffv1");
     /* 12 bits are beyond x264 */
     failures += choice(AV_CODEC_ID_H264, AV_PIX_FMT_YUV420P12, "matroska", "libx265");
     /* an encoder that would need a conversion is refused */

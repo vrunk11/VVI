@@ -6,6 +6,9 @@
  */
 #include <math.h>
 
+#include <libavutil/intreadwrite.h>
+#include <libavutil/pixdesc.h>
+
 #include "container.h"
 #include "input.h"
 
@@ -41,6 +44,8 @@ int vvi_input_open(VviInput *input, const char *path)
         return ret;
     input->decoder->pkt_timebase = stream->time_base;
     input->decoder->thread_count = 0;
+    /* crop() does it, to the last pixel */
+    input->decoder->apply_cropping = 0;
     ret = avcodec_open2(input->decoder, codec, NULL);
     if (ret < 0)
         return ret;
@@ -152,6 +157,63 @@ static void mark_fields(VviInput *input, AVFrame *frame)
         frame->flags &= ~AV_FRAME_FLAG_TOP_FIELD_FIRST;
 }
 
+/* Those that the container hides, NULL when it does not say any */
+static const AVPacketSideData *container_edges(const VviInput *input)
+{
+    const AVCodecParameters *video = input->format->streams[input->video]->codecpar;
+    const AVPacketSideData *data = av_packet_side_data_get(video->coded_side_data,
+                                                           video->nb_coded_side_data,
+                                                           AV_PKT_DATA_FRAME_CROPPING);
+
+    return data && data->size >= 16 ? data : NULL;
+}
+
+int vvi_input_container_hides(const VviInput *input)
+{
+    const AVPacketSideData *data = container_edges(input);
+
+    return data && (AV_RL64(data->data) || AV_RL64(data->data + 8));
+}
+
+/* Leaves out the edges that the video says not to show, then those that the container does.
+   Chroma stays where it is: its samples are never cut in two, nor are the two fields exchanged. */
+static int crop(VviInput *input, AVFrame *frame)
+{
+    const AVPacketSideData *data = container_edges(input);
+    const AVPixFmtDescriptor *layout = av_pix_fmt_desc_get(frame->format);
+    uint64_t edges[4] = { frame->crop_top, frame->crop_bottom, frame->crop_left,
+                          frame->crop_right };
+
+    if (data && layout) {
+        uint64_t more[4];
+
+        /* the same for all, or their size would change with the 2:2 ones */
+        if (!input->rows)
+            input->rows = vvi_interlaced(vvi_input_format(input, frame).field_order) ? 2 : 1;
+        for (int i = 0; i < 4; i++) {
+            const uint32_t unit = i < 2 ? (uint32_t)input->rows << layout->log2_chroma_h :
+                                          1u << layout->log2_chroma_w;
+
+            more[i] = edges[i] + AV_RL32(data->data + 4 * i) / unit * unit;
+        }
+        if (more[0] + more[1] < (uint64_t)frame->height &&
+            more[2] + more[3] < (uint64_t)frame->width)
+            memcpy(edges, more, sizeof(edges));
+    }
+    for (int i = 0; i < 4; i++)
+        input->hidden[i] = (uint32_t)edges[i];
+    frame->crop_top = input->keeps_hidden ? 0 : edges[0];
+    frame->crop_bottom = input->keeps_hidden ? 0 : edges[1];
+    frame->crop_left = input->keeps_hidden ? 0 : edges[2];
+    frame->crop_right = input->keeps_hidden ? 0 : edges[3];
+    return av_frame_apply_cropping(frame, AV_FRAME_CROP_UNALIGNED);
+}
+
+int vvi_input_hides(const VviInput *input)
+{
+    return input->hidden[0] || input->hidden[1] || input->hidden[2] || input->hidden[3];
+}
+
 int vvi_input_receive(VviInput *input, AVFrame *frame)
 {
     AVStream *stream = input->format->streams[input->video];
@@ -162,6 +224,8 @@ int vvi_input_receive(VviInput *input, AVFrame *frame)
     if (ret < 0)
         return ret;
     mark_fields(input, frame);
+    if ((ret = crop(input, frame)) < 0)
+        return ret;
 
     pts = frame->best_effort_timestamp;
     if (pts == AV_NOPTS_VALUE)
@@ -226,15 +290,47 @@ AVRational vvi_input_base_rate(const VviInput *input)
     return variable(stream) ? stream->r_frame_rate : vvi_input_rate(input);
 }
 
+/* What gives pictures of this size the shape asked for, else what the source says */
+static AVRational pixel_shape(const VviInput *input, const AVFrame *frame, int64_t width,
+                              int64_t height)
+{
+    AVStream *stream = input->format->streams[input->video];
+    AVRational shape;
+
+    if (input->aspect.num <= 0 || width <= 0 || height <= 0)
+        return av_guess_sample_aspect_ratio(input->format, stream, (AVFrame *)frame);
+    /* H.264 and others have 16 bits for it */
+    av_reduce(&shape.num, &shape.den, input->aspect.num * height, input->aspect.den * width,
+              UINT16_MAX);
+    return shape;
+}
+
+AVRational vvi_input_pixel_shape(const VviInput *input)
+{
+    const AVCodecParameters *video = input->format->streams[input->video]->codecpar;
+    const AVPacketSideData *data = container_edges(input);
+    int64_t width = video->width, height = video->height;
+
+    if (data) {
+        height -= (int64_t)AV_RL32(data->data) + AV_RL32(data->data + 4);
+        width -= (int64_t)AV_RL32(data->data + 8) + AV_RL32(data->data + 12);
+    }
+    return pixel_shape(input, NULL, width, height);
+}
+
 VviFormat vvi_input_format(const VviInput *input, const AVFrame *frame)
 {
     AVStream *stream = input->format->streams[input->video];
+    const uint32_t *hidden = input->hidden;
+    const int kept = input->keeps_hidden;
     VviFormat format = {
         .width = frame->width,
         .height = frame->height,
         .pixels = frame->format,
         .variable_rate = variable(stream),
-        .sample_aspect = av_guess_sample_aspect_ratio(input->format, stream, (AVFrame *)frame),
+        .sample_aspect = pixel_shape(input, frame,
+                                     frame->width - (kept ? (int64_t)hidden[2] + hidden[3] : 0),
+                                     frame->height - (kept ? (int64_t)hidden[0] + hidden[1] : 0)),
         .color = vvi_color_of(frame),
     };
     const AVRational rate = vvi_input_rate(input);
@@ -257,6 +353,29 @@ VviFormat vvi_input_format(const VviInput *input, const AVFrame *frame)
     if (!vvi_interlaced(format.field_order) && may_interlace(stream->codecpar))
         format.field_order = AV_FIELD_TT;
     return format;
+}
+
+int vvi_input_find_hidden(const VviInput *input, uint32_t edges[4])
+{
+    VviInput again = { 0 };
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    int ret = packet && frame ? vvi_input_open(&again, input->format->url) : AVERROR(ENOMEM);
+
+    while (ret >= 0 && (ret = vvi_input_receive(&again, frame)) == AVERROR(EAGAIN)) {
+        ret = vvi_input_read(&again, packet);
+        if (ret == AVERROR_EOF)
+            ret = vvi_input_send(&again, NULL);
+        else if (ret >= 0 && packet->stream_index == again.video)
+            ret = vvi_input_send(&again, packet);
+        av_packet_unref(packet);
+    }
+    if (ret >= 0)
+        memcpy(edges, again.hidden, sizeof(again.hidden));
+    av_frame_free(&frame);
+    av_packet_free(&packet);
+    vvi_input_close(&again);
+    return ret;
 }
 
 void vvi_input_close(VviInput *input)

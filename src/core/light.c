@@ -25,6 +25,11 @@
 #define PQ_C2 (2413.0 / 4096 * 32)
 #define PQ_C3 (2392.0 / 4096 * 32)
 
+/* ITU-R BT.2100 */
+#define HLG_A 0.17883277
+#define HLG_B 0.28466892
+#define HLG_C 0.55991073
+
 /* How numbers become fractions of white: (sample - zero) * scale */
 typedef struct Scale {
     double zero, scale;
@@ -34,7 +39,7 @@ struct VviLight {
     VviFormat in, out;
     int rgb;
     int count;              /* 3 colours, or grey only */
-    VviChroma *chroma[2];   /* bring U and V to the size of luma, or NULL */
+    VviChroma *chroma;      /* brings U and V to the size of luma, or NULL */
     Scale luma_in, chroma_in, luma_out, chroma_out;
     float red_v, green_u, green_v, blue_u;      /* from YUV to RGB */
     double kr, kb;          /* of the output */
@@ -61,6 +66,16 @@ double vvi_from_pq(double signal)
     const double power = pow(signal, 1 / PQ_M2);
 
     return pow(FFMAX(power - PQ_C1, 0) / (PQ_C2 - PQ_C3 * power), 1 / PQ_M1);
+}
+
+double vvi_to_hlg(double light)
+{
+    return light <= 1 / 12.0 ? sqrt(3 * light) : HLG_A * log(12 * light - HLG_B) + HLG_C;
+}
+
+double vvi_from_hlg(double signal)
+{
+    return signal <= 0.5 ? signal * signal / 3 : (exp((signal - HLG_C) / HLG_A) + HLG_B) / 12;
 }
 
 int vvi_table_fill(VviTable *table, int least, int most, int bits,
@@ -102,10 +117,9 @@ static void invert(double to[3][3], double from[3][3])
 }
 
 /* From these primaries to CIE XYZ. White is D65 for all: it stays white. */
-static void to_xyz(double matrix[3][3], enum AVColorPrimaries primaries)
+static void to_xyz(double matrix[3][3], const AVPrimaryCoefficients *p)
 {
     const AVColorPrimariesDesc *d65 = av_csp_primaries_desc_from_id(AVCOL_PRI_BT709);
-    const AVPrimaryCoefficients *p = &av_csp_primaries_desc_from_id(primaries)->prim;
     const AVCIExy points[3] = { p->r, p->g, p->b };
     const double x = av_q2d(d65->wp.x), y = av_q2d(d65->wp.y);
     const double white[3] = { x / y, 1, (1 - x - y) / y };
@@ -126,12 +140,12 @@ static void to_xyz(double matrix[3][3], enum AVColorPrimaries primaries)
     }
 }
 
-void vvi_light_mix(float mix[3][3], enum AVColorPrimaries from, enum AVColorPrimaries to)
+void vvi_light_mix(float mix[3][3], const AVPrimaryCoefficients *from, enum AVColorPrimaries to)
 {
     double source[3][3], wanted[3][3], back[3][3];
 
     to_xyz(source, from);
-    to_xyz(wanted, to);
+    to_xyz(wanted, &av_csp_primaries_desc_from_id(to)->prim);
     invert(back, wanted);
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) {
@@ -268,17 +282,14 @@ int vvi_light_new(VviLight **made, const VviFormat *in, const VviFormat *out)
     for (int i = 0; i < light->parts * 4; i++)
         if (!(light->lines[i / 4][i % 4] = av_malloc_array(in->width, sizeof(float))))
             return AVERROR(ENOMEM);
-    for (int i = 0; ret >= 0 && in->pixels != out->pixels && i < 2; i++)
-        ret = vvi_chroma_new(&light->chroma[i], in, out, in->bits, NULL);
-    return ret;
+    return in->pixels != out->pixels ? vvi_chroma_new(&light->chroma, in, out, in->bits, NULL) : 0;
 }
 
 void vvi_light_free(VviLight *light)
 {
     if (!light)
         return;
-    vvi_chroma_free(light->chroma[0]);
-    vvi_chroma_free(light->chroma[1]);
+    vvi_chroma_free(light->chroma);
     for (int i = 0; i < VVI_MOST_THREADS * 4; i++)
         av_free(light->lines[i / 4][i % 4]);
     av_free(light);
@@ -352,7 +363,7 @@ static void convert_line(const VviLight *light, float *const *lines, int y)
     const int width = light->in.width, count = light->count;
 
     for (int i = 0; i < count; i++)
-        read_line(i && light->chroma[0] ? light->to : light->from, i, y,
+        read_line(i && light->chroma ? light->to : light->from, i, y,
                   i && !light->rgb ? light->chroma_in : light->luma_in, lines[i]);
     if (count == 3 && !light->rgb)
         to_rgb(light, lines[0], lines[1], lines[2], width);
@@ -369,17 +380,9 @@ static void convert_part(void *opaque, int part, int parts)
     const VviLight *light = opaque;
     const int height = light->in.height;
 
-    for (int y = height * part / parts; y < height * (part + 1) / parts; y++)
+    for (int y = vvi_part_start(height, part, parts); y < vvi_part_start(height, part + 1, parts);
+         y++)
         convert_line(light, light->lines[part], y);
-}
-
-static void resample_part(void *opaque, int part, int parts)
-{
-    const VviLight *light = opaque;
-
-    (void)parts;
-    vvi_chroma_resample(light->chroma[part], &light->from->planes[part + 1],
-                        &light->to->planes[part + 1], light->in.field);
 }
 
 static void copy_plane(const VviPicture *from, VviPicture *to, int index)
@@ -405,8 +408,8 @@ int vvi_light_process(VviLight *light, VviPicture *picture, VviLightWork work,
     light->to = made;
     light->work = work;
     light->context = context;
-    if (light->chroma[0])
-        vvi_parallel(resample_part, light, 2);
+    for (int i = 1; light->chroma && i < 3; i++)
+        vvi_chroma_resample(light->chroma, &picture->planes[i], &made->planes[i], light->in.field);
     vvi_parallel(convert_part, light, light->parts);
     if (picture->count == 4 || picture->count == 2)
         copy_plane(picture, made, picture->count - 1);
@@ -436,8 +439,9 @@ static void look_part(void *opaque, int part, int parts)
     const VviPlane *size = &light->from->planes[light->count - 1];
     float *const *lines = light->lines[part];
 
-    for (int y = size->height * part / parts; y < size->height * (part + 1) / parts; y++) {
-        if (light->chroma[0])
+    for (int y = vvi_part_start(size->height, part, parts);
+         y < vvi_part_start(size->height, part + 1, parts); y++) {
+        if (light->chroma)
             read_mean(light, lines, y, 1 << layout->log2_chroma_w, 1 << layout->log2_chroma_h);
         else
             read_line(light->from, 0, y, light->luma_in, lines[0]);

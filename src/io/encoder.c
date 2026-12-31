@@ -152,18 +152,37 @@ static void consider(VviEncoderChoice *best, const AVCodec *codec, enum AVPixelF
         *best = (VviEncoderChoice){ codec, match };
 }
 
+/* Can it hold pictures of this size, and say by itself that they are interlaced? Those that code
+   blocks of pixels need whole samples of chroma, in each field. */
+static int suits_playback(const AVCodec *codec, enum AVPixelFormat pixels, const VviSource *source)
+{
+    const AVPixFmtDescriptor *layout = av_pix_fmt_desc_get(pixels);
+    const int lines = (source->interlaced ? 2 : 1) << layout->log2_chroma_h;
+
+    return codec->id == AV_CODEC_ID_FFV1 ||
+           (!(source->width % (1 << layout->log2_chroma_w)) && !(source->height % lines) &&
+            (!source->interlaced || vvi_encoder_says_fields(codec)));
+}
+
 /* Among those that lose nothing of the pictures they get, the one that changes them the least
    to begin with: where FFV1 has the depth and HEVC does not, it is FFV1 */
-static VviEncoderChoice choose_lossless(enum AVPixelFormat pixels, enum AVCodecID source,
-                                        const AVOutputFormat *container)
+static VviEncoderChoice choose_lossless(const VviOptions *asked, enum AVPixelFormat pixels,
+                                        const VviSource *source, const AVOutputFormat *container)
 {
     static const char *const lossless[] = { "ffv1", "libx265", "libx264", "libx264rgb" };
+    static const char *const playback[] = { "libx264", "libx265", "ffv1" };
     const VviOptions options = { 0 };
-    const AVCodec *codec = vvi_codec_is_lossless(source) ? avcodec_find_encoder(source) : NULL;
+    const AVCodec *codec = vvi_codec_is_lossless(source->codec) ?
+                           avcodec_find_encoder(source->codec) : NULL;
     VviEncoderChoice best = { 0 };
 
     if (codec)
         consider(&best, usable(codec->name, &options, container), pixels);
+    for (size_t i = 0; asked->playback && i < COUNT(playback); i++) {
+        codec = usable(playback[i], &options, container);
+        if (codec && suits_playback(codec, pixels, source))
+            consider(&best, codec, pixels);
+    }
     for (size_t i = 0; i < COUNT(lossless); i++)
         consider(&best, usable(lossless[i], &options, container), pixels);
     /* last, the samples themselves, where the container has a name for their layout */
@@ -173,7 +192,7 @@ static VviEncoderChoice choose_lossless(enum AVPixelFormat pixels, enum AVCodecI
 }
 
 VviEncoderChoice vvi_encoder_choose(const VviOptions *options, enum AVPixelFormat pixels,
-                                    enum AVCodecID source, const AVOutputFormat *container)
+                                    const VviSource *source, const AVOutputFormat *container)
 {
     VviEncoderChoice best = { 0 };
     const AVCodec *codec;
@@ -183,19 +202,19 @@ VviEncoderChoice vvi_encoder_choose(const VviOptions *options, enum AVPixelForma
         return best;
     }
     if (options->lossless)
-        return choose_lossless(pixels, source, container);
+        return choose_lossless(options, pixels, source, container);
     /* a lossless source stays in its own codec: v210 gives v210 */
-    if (vvi_codec_is_lossless(source) && (codec = avcodec_find_encoder(source)))
+    if (vvi_codec_is_lossless(source->codec) && (codec = avcodec_find_encoder(source->codec)))
         consider(&best, usable(codec->name, options, container), pixels);
     for (size_t i = 0; i < COUNT(similar); i++)
-        if (similar[i].source == source)
+        if (similar[i].source == source->codec)
             consider(&best, usable(similar[i].name, options, container), pixels);
     for (size_t i = 0; i < COUNT(better); i++)
         consider(&best, usable(better[i], options, container), pixels);
     return best;
 }
 
-const char *vvi_encoder_lossy(enum AVPixelFormat pixels, enum AVCodecID source,
+const char *vvi_encoder_lossy(enum AVPixelFormat pixels, const VviSource *source,
                               const AVOutputFormat *container)
 {
     /* only those that lose something have it */
@@ -262,9 +281,12 @@ int vvi_encoder_open(VviEncoder *encoder, const VviOptions *options, const VviFo
                      enum AVCodecID source, const AVOutputFormat *container)
 {
     const char *name = options->video_codec;
+    const VviSource like = { source, format->width, format->height,
+                             vvi_interlaced(format->field_order) };
     const AVCodec *found = name ? avcodec_find_encoder_by_name(name)
-                                : vvi_encoder_choose(options, format->pixels, source,
+                                : vvi_encoder_choose(options, format->pixels, &like,
                                                      container).codec;
+    const int quick = options->playback && options->lossless;
     const struct EncoderDefaults *defaults;
     AVCodecContext *codec;
     int ret;
@@ -319,13 +341,19 @@ int vvi_encoder_open(VviEncoder *encoder, const VviOptions *options, const VviFo
                            defaults->lossless : defaults->value)) < 0) ||
         (!options->lossless &&
          (ret = set_option(codec, "crf", options->crf ? options->crf : defaults->crf)) < 0) ||
-        (ret = set_option(codec, "preset", options->preset)) < 0)
+        (ret = set_option(codec, "preset", quick && defaults->lossless ? "ultrafast" :
+                                                                         options->preset)) < 0)
         return ret;
-    return avcodec_open2(codec, found, NULL);
+    if ((ret = avcodec_open2(codec, found, NULL)) < 0)
+        return ret;
+    encoder->thread = vvi_codec_thread_new(codec);
+    return encoder->thread ? 0 : AVERROR(ENOMEM);
 }
 
 void vvi_encoder_close(VviEncoder *encoder)
 {
+    vvi_codec_thread_free(encoder->thread);
+    encoder->thread = NULL;
     avcodec_free_context(&encoder->codec);
 }
 
@@ -357,7 +385,7 @@ int vvi_encoder_send(VviEncoder *encoder, AVFrame *picture)
     AVCodecContext *codec = encoder->codec;
 
     if (!picture)
-        return avcodec_send_frame(codec, NULL);
+        return vvi_codec_thread_send(encoder->thread, NULL);
 
     report_dynamic(encoder, picture);
     picture->duration = av_rescale_q(picture->duration, VVI_TIME_BASE, codec->time_base);
@@ -368,10 +396,10 @@ int vvi_encoder_send(VviEncoder *encoder, AVFrame *picture)
     encoder->pictures++;
     /* the encoder chooses the type of each picture, not the source */
     picture->pict_type = AV_PICTURE_TYPE_NONE;
-    return avcodec_send_frame(codec, picture);
+    return vvi_codec_thread_send(encoder->thread, picture);
 }
 
 int vvi_encoder_receive(VviEncoder *encoder, AVPacket *packet)
 {
-    return avcodec_receive_packet(encoder->codec, packet);
+    return vvi_codec_thread_receive(encoder->thread, packet);
 }

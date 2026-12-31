@@ -38,6 +38,10 @@ int vvi_is_limited(const VviFormat *format);
 /* Does this picture use that room? More than what compression spills there. */
 int vvi_goes_beyond(const AVFrame *frame, const VviFormat *format);
 
+/* The same rolloff in the picture itself, which keeps its depth and all the precision there is.
+   What the format says of its pixels is what the source had. */
+void vvi_roll_off(VviPicture *picture, const VviFormat *format, VviStrength strength);
+
 /* What a picture needs, from the values that go the furthest */
 VviStrength vvi_strength_needed(const VviPicture *picture, const VviFormat *format,
                                 enum AVPixelFormat source);

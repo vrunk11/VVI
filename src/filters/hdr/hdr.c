@@ -86,6 +86,7 @@ static int open_hdr(void *opaque, const void *opaque_settings, const VviFormat *
 {
     State *state = opaque;
     const VviHdrSettings *settings = opaque_settings;
+    enum AVColorPrimaries shown;
     int ret;
 
     if (in->color.transfer == AVCOL_TRC_SMPTE2084 || in->color.transfer == AVCOL_TRC_ARIB_STD_B67) {
@@ -101,8 +102,8 @@ static int open_hdr(void *opaque, const void *opaque_settings, const VviFormat *
     out->overflow = VVI_INSIDE;
     if (out->pixels == AV_PIX_FMT_NONE)
         return AVERROR(ENOSYS);
-    vvi_light_mix(state->mix, vvi_wider_primaries(vvi_light_primaries(in), settings->gamut),
-                  AVCOL_PRI_BT2020);
+    shown = vvi_wider_primaries(vvi_light_primaries(in), settings->gamut);
+    vvi_light_mix(state->mix, &av_csp_primaries_desc_from_id(shown)->prim, AVCOL_PRI_BT2020);
     if ((ret = vvi_table_fill(&state->shown, -16, 1, 7, show, &settings->white)) < 0 ||
         (ret = vvi_table_fill(&state->signal, -30, 1, 7, encode, NULL)) < 0)
         return ret;

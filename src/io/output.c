@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <libavutil/intreadwrite.h>
+
 #include "container.h"
 #include "output.h"
 
@@ -503,6 +505,22 @@ static int copy_presentation(AVCodecParameters *to, const AVCodecParameters *fro
     return 0;
 }
 
+/* Edges that the pictures still have and that are not to be shown */
+static int say_hidden(AVCodecParameters *video, const VviInput *input)
+{
+    AVPacketSideData *data;
+
+    if (!input->keeps_hidden || !vvi_input_hides(input))
+        return 0;
+    data = av_packet_side_data_new(&video->coded_side_data, &video->nb_coded_side_data,
+                                   AV_PKT_DATA_FRAME_CROPPING, sizeof(input->hidden), 0);
+    if (!data)
+        return AVERROR(ENOMEM);
+    for (int i = 0; i < 4; i++)
+        AV_WL32(data->data + 4 * i, input->hidden[i]);
+    return 0;
+}
+
 /* What the encoder is chosen after */
 static enum AVCodecID source_codec(const VviOutput *output)
 {
@@ -513,10 +531,27 @@ static enum AVCodecID source_codec(const VviOutput *output)
     return output->options->hdr && !vvi_codec_is_lossless(source) ? AV_CODEC_ID_HEVC : source;
 }
 
+VviSource vvi_output_source(const VviOutput *output)
+{
+    const VviInput *input = output->input;
+    const AVCodecParameters *video = input->format->streams[input->video]->codecpar;
+    uint32_t hidden[4] = { 0 };
+
+    if (!input->keeps_hidden && vvi_input_hides(input))
+        memcpy(hidden, input->hidden, sizeof(hidden));
+    return (VviSource){
+        .codec = source_codec(output),
+        .width = video->width - (int)(hidden[2] + hidden[3]),
+        .height = video->height - (int)(hidden[0] + hidden[1]),
+        .interlaced = vvi_interlaced(vvi_input_field_order(input)),
+    };
+}
+
 VviEncoderChoice vvi_output_choose(const VviOutput *output, enum AVPixelFormat pixels)
 {
-    return vvi_encoder_choose(output->options, pixels, source_codec(output),
-                              output->format->oformat);
+    const VviSource source = vvi_output_source(output);
+
+    return vvi_encoder_choose(output->options, pixels, &source, output->format->oformat);
 }
 
 /* Players of Apple expect this tag for HEVC in MP4 and MOV */
@@ -544,8 +579,8 @@ static int start_video(VviOutput *output, const VviFormat *format)
     if (ret < 0)
         return ret;
     video->codecpar->field_order = format->field_order;
-    ret = copy_presentation(video->codecpar, source->codecpar);
-    if (ret < 0)
+    if ((ret = copy_presentation(video->codecpar, source->codecpar)) < 0 ||
+        (ret = say_hidden(video->codecpar, output->input)) < 0)
         return ret;
     video->time_base = codec->time_base;
     /* the pictures place themselves: no rate is promised when it varies */
@@ -624,49 +659,101 @@ static int open_layout(VviOutput *output, const AVStream *source)
 }
 
 /* Players believe the video before the container: both say it, where the video can */
-static int open_label(VviOutput *output, const AVStream *source, const VviColor *color)
+static const char *metadata_filter(enum AVCodecID codec)
 {
-    AVCodecParameters *video = output->video->codecpar;
-    enum AVColorSpace matrix = color->matrix;
-    const char *filter = NULL, *spelling = "colour_primaries=%d:transfer_characteristics=%d:"
-                                           "matrix_coefficients=%d";
-    char options[128], name[160];
-    int ret;
-
-    switch (video->codec_id) {
+    switch (codec) {
     case AV_CODEC_ID_H264:
-        filter = "h264_metadata";
-        break;
+        return "h264_metadata";
     case AV_CODEC_ID_HEVC:
-        filter = "hevc_metadata";
-        break;
+        return "hevc_metadata";
     case AV_CODEC_ID_MPEG2VIDEO:
-        filter = "mpeg2_metadata";
-        break;
+        return "mpeg2_metadata";
     case AV_CODEC_ID_AV1:
-        filter = "av1_metadata";
-        spelling = "color_primaries=%d:transfer_characteristics=%d:matrix_coefficients=%d";
-        break;
+        return "av1_metadata";
     case AV_CODEC_ID_PRORES:
-        filter = "prores_metadata";
+        return "prores_metadata";
+    default:
+        return NULL;
+    }
+}
+
+/* Says other colours in the video */
+static void label_colors(AVCodecParameters *video, const VviColor *color, char *options,
+                         size_t size)
+{
+    const char *spelling = "colour_primaries=%d:transfer_characteristics=%d:"
+                           "matrix_coefficients=%d";
+    enum AVColorSpace matrix = color->matrix;
+
+    if (video->codec_id == AV_CODEC_ID_AV1) {
+        spelling = "color_primaries=%d:transfer_characteristics=%d:matrix_coefficients=%d";
+    } else if (video->codec_id == AV_CODEC_ID_PRORES) {
         spelling = "color_primaries=%d:color_trc=%d:colorspace=%d";
         /* the same numbers, under the only name it has for them */
         if (matrix == AVCOL_SPC_BT470BG)
             matrix = AVCOL_SPC_SMPTE170M;
-        break;
-    default:
-        break;
     }
-    if (filter) {
-        snprintf(options, sizeof(options), spelling, color->primaries, color->transfer, matrix);
-        snprintf(name, sizeof(name), "%s=%s", filter, options);
-        if ((ret = open_filter(output, name, source->time_base, &output->label)) < 0)
-            return ret;
-    }
+    snprintf(options, size, spelling, color->primaries, color->transfer, matrix);
     video->color_primaries = color->primaries;
     video->color_trc = color->transfer;
     video->color_space = matrix;
-    return 0;
+}
+
+/* Says another shape in the video. The container does it for those that cannot. */
+static void label_aspect(const VviOutput *output, char *options, size_t size)
+{
+    const enum AVCodecID codec = output->video->codecpar->codec_id;
+    const AVRational aspect = output->input->aspect;
+    const AVRational pixel = vvi_input_pixel_shape(output->input);
+
+    if (aspect.num <= 0)
+        return;
+    if (codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC)
+        snprintf(options, size, "sample_aspect_ratio=%d/%d", pixel.num, pixel.den);
+    else if (codec == AV_CODEC_ID_MPEG2VIDEO && vvi_mpeg2_has_aspect(aspect))
+        snprintf(options, size, "display_aspect_ratio=%d/%d", aspect.num, aspect.den);
+}
+
+/* The container of the source hides edges, and that of the output cannot: the video says it, if it
+   can. Else they are shown, as the pictures do not change. */
+static void label_edges(const VviOutput *output, char *options, size_t size)
+{
+    const enum AVCodecID codec = output->video->codecpar->codec_id;
+    uint32_t edges[4];
+
+    if (!vvi_input_container_hides(output->input) ||
+        vvi_container_hides(output->format->oformat))
+        return;
+    if ((codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC) &&
+        vvi_input_find_hidden(output->input, edges) >= 0)
+        snprintf(options, size, "crop_top=%u:crop_bottom=%u:crop_left=%u:crop_right=%u",
+                 edges[0], edges[1], edges[2], edges[3]);
+    else
+        fprintf(stderr, "vvi: %s in %s cannot say that the source hides some edges, they are "
+                "shown\n", avcodec_get_name(codec), output->format->oformat->name);
+}
+
+/* Writes in the video what it says of itself, when that changes */
+static int open_label(VviOutput *output, const AVStream *source, const VviColor *color)
+{
+    const char *filter = metadata_filter(output->video->codecpar->codec_id);
+    char parts[3][128] = { "", "", "" }, name[480];
+    size_t length;
+
+    if (color)
+        label_colors(output->video->codecpar, color, parts[0], sizeof(parts[0]));
+    label_edges(output, parts[1], sizeof(parts[1]));
+    label_aspect(output, parts[2], sizeof(parts[2]));
+    if (!filter || (!*parts[0] && !*parts[1] && !*parts[2]))
+        return 0;
+    length = (size_t)snprintf(name, sizeof(name), "%s", filter);
+    for (int i = 0, first = 1; i < 3; i++)
+        if (*parts[i]) {
+            length += (size_t)snprintf(name + length, sizeof(name) - length, "%c%s",
+                                       first ? '=' : ':', parts[i]);
+            first = 0;
+        }
+    return open_filter(output, name, source->time_base, &output->label);
 }
 
 int vvi_output_start_copy(VviOutput *output, const VviColor *color)
@@ -680,7 +767,7 @@ int vvi_output_start_copy(VviOutput *output, const VviColor *color)
     int ret = avcodec_parameters_copy(video->codecpar, source->codecpar);
 
     if (ret < 0 || (ret = open_layout(output, source)) < 0 ||
-        (color && (ret = open_label(output, source, color)) < 0))
+        (ret = open_label(output, source, color)) < 0)
         return ret;
     /* the name of the codec stays if it means the same there */
     if (av_codec_get_id(container->codec_tag, source->codecpar->codec_tag) !=
@@ -701,7 +788,7 @@ int vvi_output_start_copy(VviOutput *output, const VviColor *color)
         if (!vvi_input_is_variable(input))
             video->avg_frame_rate = moved;
     }
-    video->sample_aspect_ratio = av_guess_sample_aspect_ratio(input->format, source, NULL);
+    video->sample_aspect_ratio = vvi_input_pixel_shape(input);
     video->codecpar->sample_aspect_ratio = video->sample_aspect_ratio;
     video->disposition = source->disposition;
     av_dict_copy(&video->metadata, source->metadata, 0);

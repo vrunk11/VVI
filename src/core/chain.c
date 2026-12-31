@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: 2026 vrunk11
  */
-#include <math.h>
 #include <stdio.h>
 
 #include <libavutil/common.h>
@@ -16,7 +15,9 @@
 #include "chroma.h"
 #include "convert.h"
 #include "fields.h"
+#include "memory.h"
 #include "pack.h"
+#include "parallel.h"
 #include "window.h"
 
 /* A step at work on whole pictures, or on one of the two fields */
@@ -81,6 +82,8 @@ VviChain *vvi_chain_new(VviReceiver receiver, void *context)
     if (chain) {
         chain->receiver = receiver;
         chain->context = context;
+        vvi_memory_open();
+        vvi_parallel_open();
     }
     return chain;
 }
@@ -109,6 +112,8 @@ void vvi_chain_free(VviChain *chain)
     vvi_convert_free(chain->convert);
     vvi_window_free(chain->window);
     av_free(chain);
+    vvi_parallel_close();
+    vvi_memory_close();
 }
 
 int vvi_chain_add(VviChain *chain, const VviStepType *type, const void *settings)
@@ -141,16 +146,6 @@ void vvi_chain_set_chroma(VviChain *chain, const VviChromaSettings *settings)
     chain->has_chroma_settings = settings != NULL;
     if (settings)
         chain->chroma_settings = *settings;
-}
-
-/* Half of the window is held in memory: the larger the pictures, the shorter it
-   is. 10 seconds up to 1080p, then one less each time their area doubles: 8 in 4K,
-   6 in 8K, and on for any larger size. */
-static double default_window(const VviFormat *format)
-{
-    const double area = (double)format->width * format->height / (1920 * 1080);
-
-    return av_clipd(10 - log2(area), 1, 10);
 }
 
 int vvi_chain_is_empty(const VviChain *chain)
@@ -316,7 +311,7 @@ int vvi_chain_open(VviChain *chain, const VviFormat *input, int bits)
     chain->output = format;
     chain->natural = format.pixels;
     chain->last_pts = AV_NOPTS_VALUE;
-    chain->seconds = default_window(&format);
+    chain->seconds = vvi_window_usual(format.width, format.height);
     /* one more bit, or two where no format has just one more */
     depth = FFMAX(vvi_pixels_depth(input->pixels) + 1, vvi_pixels_depth(format.pixels));
     /* full range has nothing more to give when it is there already */
@@ -430,33 +425,22 @@ static int write_ready(VviChain *chain, int ended)
     return ret;
 }
 
-/* Moves chain->time on to this picture. Without a timestamp, it follows the last. */
-static double next_time(VviChain *chain, const AVFrame *info)
-{
-    const AVRational rate = chain->output.frame_rate;
-    const double step = rate.num > 0 && rate.den > 0 ? av_q2d(av_inv_q(rate)) : 1 / 25.0;
-
-    return chain->time = info->pts == AV_NOPTS_VALUE ? chain->time + step :
-                                                       (double)info->pts / VVI_TICKS;
-}
-
 /* End of the chain. Takes the picture. */
 static int leave(VviChain *chain, VviPicture *picture)
 {
     VviStrength needed;
-    double time;
     int ret;
 
     if (!chain->output.overflow)
         return write(chain, picture, (VviStrength){ { 0 } });
 
     needed = vvi_strength_needed(picture, &chain->output, chain->source);
-    time = next_time(chain, picture->info);
+    chain->time = vvi_window_time(chain->time, picture->info, chain->output.frame_rate);
     if (!chain->window && !(chain->window = vvi_window_new(chain->seconds))) {
         vvi_picture_free(picture);
         return AVERROR(ENOMEM);
     }
-    ret = vvi_window_push(chain->window, picture, time, needed);
+    ret = vvi_window_push(chain->window, picture, chain->time, needed);
     return ret < 0 ? ret : write_ready(chain, 0);
 }
 

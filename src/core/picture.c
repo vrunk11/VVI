@@ -12,6 +12,7 @@
 #include <libavutil/pixdesc.h>
 
 #include "vvi/picture.h"
+#include "memory.h"
 
 /* Lines take a multiple of this many bytes, for vector instructions */
 #define ALIGNMENT 64
@@ -39,7 +40,7 @@ VviPicture *vvi_picture_new(const VviFormat *format, const AVFrame *from)
         plane->width = AV_CEIL_RSHIFT(format->width, chroma ? layout->log2_chroma_w : 0);
         plane->height = AV_CEIL_RSHIFT(format->height, chroma ? layout->log2_chroma_h : 0);
         plane->stride = FFALIGN((ptrdiff_t)plane->width * bytes, ALIGNMENT) / bytes;
-        plane->data = av_malloc_array(plane->height, plane->stride * bytes);
+        plane->data = vvi_block_new((size_t)plane->height * plane->stride * bytes);
         if (!plane->data)
             goto fail;
     }
@@ -63,8 +64,10 @@ VviPicture *vvi_picture_copy(const VviPicture *picture)
         av_frame_free(&copy->info);
     for (int i = 0; i < picture->count; i++) {
         const VviPlane *plane = &picture->planes[i];
-        copy->planes[i].data = av_memdup(plane->data,
-                                         plane->height * plane->stride * (picture->bits / 8));
+        const size_t size = plane->height * plane->stride * (picture->bits / 8);
+
+        if ((copy->planes[i].data = vvi_block_new(size)))
+            memcpy(copy->planes[i].data, plane->data, size);
     }
     for (int i = 0; i < copy->count; i++)
         if (!copy->info || !copy->planes[i].data) {
@@ -80,7 +83,7 @@ void vvi_picture_free(VviPicture *picture)
         return;
     av_frame_free(&picture->info);
     for (int i = 0; i < picture->count; i++)
-        av_free(picture->planes[i].data);
+        vvi_block_free(picture->planes[i].data);
     av_free(picture);
 }
 

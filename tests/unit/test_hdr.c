@@ -10,6 +10,7 @@
 #include <libavutil/common.h>
 #include <libavutil/error.h>
 
+#include "../../src/core/overshoot.h"
 #include "../../src/filters/hdr/hdr.h"
 #include "check.h"
 
@@ -18,6 +19,7 @@
 
 static double got[3];
 static int marked;
+static int beyond;
 
 /* SMPTE ST 2084, from a signal to cd/m2 */
 static double light_of(double signal)
@@ -52,15 +54,18 @@ static int receive(void *context, const VviFormat *format, AVFrame *picture)
     return 0;
 }
 
-/* A picture of one colour, 8-bit samples of BT.709 */
+/* A picture of one colour, 8-bit samples of BT.709. beyond: what goes beyond black and white is
+   brought back before. */
 static int run(const VviHdrSettings *settings, enum AVPixelFormat pixels,
                enum AVColorRange range, enum AVColorTransferCharacteristic transfer,
                const int *color, int bits)
 {
+    static const VviOvershootSettings usual = { 0 };
     VviFormat format = {
         .width = WIDTH, .height = HEIGHT, .pixels = pixels, .frame_rate = { 25, 1 },
         .color = { .range = range, .primaries = AVCOL_PRI_BT709, .transfer = transfer,
                    .matrix = AVCOL_SPC_BT709 },
+        .overflow = beyond ? VVI_NEAR : VVI_INSIDE,
     };
     VviFormat target = format;
     AVFrame *picture = av_frame_alloc();
@@ -79,7 +84,8 @@ static int run(const VviHdrSettings *settings, enum AVPixelFormat pixels,
         for (int y = 0; y < (i && pixels == AV_PIX_FMT_YUV420P ? HEIGHT / 2 : HEIGHT); y++)
             memset(picture->data[i] + y * picture->linesize[i], color[i],
                    i && pixels == AV_PIX_FMT_YUV420P ? WIDTH / 2 : WIDTH);
-    if (ret >= 0 && (ret = vvi_chain_add(chain, &vvi_hdr, settings)) >= 0 &&
+    if (ret >= 0 && (ret = vvi_chain_add(chain, &vvi_overshoot, &usual)) >= 0 &&
+        (ret = vvi_chain_add(chain, &vvi_hdr, settings)) >= 0 &&
         (ret = vvi_chain_set_target(chain, &target)) >= 0 &&
         (ret = vvi_chain_open(chain, &format, bits)) >= 0 &&
         (ret = vvi_chain_push(chain, picture)) >= 0)
@@ -128,6 +134,11 @@ int main(void)
             /* beyond white there is still something */
             CHECK(run(&p3, pixels, AVCOL_RANGE_MPEG, sdr, bright, bits) == 0);
             CHECK(near(493, 493, 493));
+            /* unless the source uses that room: then it is brought back to white */
+            beyond = 1;
+            CHECK(run(&p3, pixels, AVCOL_RANGE_MPEG, sdr, bright, bits) == 0);
+            CHECK(near(400, 400, 400));
+            beyond = 0;
             CHECK(run(&p3, pixels, AVCOL_RANGE_JPEG, sdr, full_white, bits) == 0);
             CHECK(near(400, 400, 400));
             /* the red of BT.709, by the matrices of ITU-R BT.2087 and of P3 */

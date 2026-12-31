@@ -12,14 +12,23 @@
 
 #include "vvi/format.h"
 #include "vvi/transcode.h"
+#include "codec_thread.h"
 #include "pixels.h"
 
 typedef struct VviEncoder {
-    AVCodecContext *codec;      /* NULL until opened */
+    AVCodecContext *codec;      /* NULL until opened; what it was opened with can be read */
+    VviCodecThread *thread;     /* uses it */
     int64_t pictures;
     int64_t last_pts;
     int dynamic_reported;       /* the loss of dynamic HDR metadata was said */
 } VviEncoder;
+
+/* What an encoder is chosen after */
+typedef struct VviSource {
+    enum AVCodecID codec;
+    int width, height;          /* of the pictures it would get */
+    int interlaced;
+} VviSource;
 
 /* The encoder takes the pictures as they are: it is refused when it does not
    have their pixel format. Without a choice in the options, takes one like the
@@ -28,7 +37,7 @@ int vvi_encoder_open(VviEncoder *encoder, const VviOptions *options, const VviFo
                      enum AVCodecID source, const AVOutputFormat *container);
 /* The one that loses the least when some loss is accepted, with this for options->crf */
 #define VVI_CRF_HIGHEST "1"
-const char *vvi_encoder_lossy(enum AVPixelFormat pixels, enum AVCodecID source,
+const char *vvi_encoder_lossy(enum AVPixelFormat pixels, const VviSource *source,
                               const AVOutputFormat *container);
 /* What the encoder would get for these pixels: the same, or else a better format, or
    else the least bad */
@@ -41,9 +50,10 @@ typedef struct VviEncoderChoice {
 
 /* The encoder of the options. Without one: the first that keeps these pixels, or else the one
    that has the closest better format, or else the least bad. With options->lossless, only among
-   those that lose nothing of what they get. */
+   those that lose nothing of what they get; with options->playback too, those that players
+   decode fast and that say their colours and their fields themselves come first. */
 VviEncoderChoice vvi_encoder_choose(const VviOptions *options, enum AVPixelFormat pixels,
-                                    enum AVCodecID source, const AVOutputFormat *container);
+                                    const VviSource *source, const AVOutputFormat *container);
 void vvi_encoder_close(VviEncoder *encoder);
 
 /* Sends a picture, whose timestamps may be modified; NULL drains the encoder */

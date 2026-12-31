@@ -18,6 +18,14 @@
    it is known. */
 typedef struct VviWindow VviWindow;
 
+/* The usual length in seconds. Half of the window is held in memory: the larger the pictures, the
+   shorter it is. 10 seconds up to 1080p, then one less each time their area doubles: 8 in 4K, 6 in
+   8K, and on for any larger size. */
+double vvi_window_usual(int width, int height);
+/* The time of a picture in seconds. Without a timestamp, it follows the one before, which was at
+   `last`. */
+double vvi_window_time(double last, const AVFrame *info, AVRational rate);
+
 /* seconds: the whole window, more than 0 */
 VviWindow *vvi_window_new(double seconds);
 void vvi_window_free(VviWindow *window);

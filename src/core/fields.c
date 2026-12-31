@@ -12,6 +12,7 @@
 #include <libavutil/mem.h>
 
 #include "fields.h"
+#include "parallel.h"
 
 struct VviWeaver {
     AVFifo *waiting;        /* pictures, all of the same field */
@@ -34,26 +35,48 @@ static uint8_t *line_of(const VviPicture *picture, int plane, int y)
     return (uint8_t *)from->data + y * from->stride * (picture->bits / 8);
 }
 
+/* A whole picture and its fields */
+typedef struct Apart {
+    const VviPicture *whole;
+    const VviPicture *fields[2];    /* the top one first */
+} Apart;
+
+static void copy_line(const VviPicture *to, int y, const VviPicture *from, int from_y, int plane)
+{
+    memcpy(line_of(to, plane, y), line_of(from, plane, from_y),
+           to->planes[plane].width * (size_t)(to->bits / 8));
+}
+
+static void take_line(void *context, int part, int plane, int y)
+{
+    const Apart *apart = context;
+    const int first = !apart->fields[0], height = apart->whole->planes[plane].height;
+    int from = 2 * y + first;
+
+    (void)part;
+    while (from >= height)
+        from -= from > 1 ? 2 : 1;
+    copy_line(apart->fields[first], y, apart->whole, from, plane);
+}
+
+static void weave_line(void *context, int part, int plane, int y)
+{
+    const Apart *apart = context;
+
+    (void)part;
+    copy_line(apart->whole, y, apart->fields[y % 2], y / 2, plane);
+}
+
 VviPicture *vvi_field_take(const VviPicture *picture, const VviFormat *format)
 {
-    const int first = format->field == VVI_BOTTOM;
     VviPicture *field = vvi_picture_new(format, picture->info);
+    Apart apart = { .whole = picture };
 
-    for (int i = 0; field && i < field->count; i++) {
-        const VviPlane *plane = &field->planes[i];
-        const int height = picture->planes[i].height;
-
-        for (int y = 0; y < plane->height; y++) {
-            int from = 2 * y + first;
-
-            while (from >= height)
-                from -= from > 1 ? 2 : 1;
-            memcpy(line_of(field, i, y), line_of(picture, i, from),
-                   plane->width * (size_t)(field->bits / 8));
-        }
-    }
-    if (field)
-        field->info->flags &= ~AV_FRAME_FLAG_INTERLACED;
+    if (!field)
+        return NULL;
+    apart.fields[format->field == VVI_BOTTOM] = field;
+    vvi_parallel_lines(field, take_line, &apart);
+    field->info->flags &= ~AV_FRAME_FLAG_INTERLACED;
     return field;
 }
 
@@ -89,7 +112,7 @@ int vvi_weaver_push(VviWeaver *weaver, enum VviField field, VviPicture *picture,
                     const VviFormat *format, VviPicture **whole)
 {
     VviPicture *other, *made;
-    const VviPicture *top, *bottom;
+    Apart apart;
 
     *whole = NULL;
     if (!vvi_weaver_waits(weaver) || weaver->field == field) {
@@ -101,15 +124,13 @@ int vvi_weaver_push(VviWeaver *weaver, enum VviField field, VviPicture *picture,
         return ret;
     }
     av_fifo_read(weaver->waiting, &other, 1);
-    top = field == VVI_TOP ? picture : other;
-    bottom = field == VVI_TOP ? other : picture;
-    made = vvi_picture_new(format, top->info);
-    for (int i = 0; made && i < made->count; i++)
-        for (int y = 0; y < made->planes[i].height; y++)
-            memcpy(line_of(made, i, y), line_of(y % 2 ? bottom : top, i, y / 2),
-                   made->planes[i].width * (size_t)(made->bits / 8));
-    if (made)
+    apart.fields[0] = field == VVI_TOP ? picture : other;
+    apart.fields[1] = field == VVI_TOP ? other : picture;
+    apart.whole = made = vvi_picture_new(format, apart.fields[0]->info);
+    if (made) {
+        vvi_parallel_lines(made, weave_line, &apart);
         made->info->flags |= AV_FRAME_FLAG_INTERLACED;
+    }
     vvi_picture_free(other);
     vvi_picture_free(picture);
     *whole = made;

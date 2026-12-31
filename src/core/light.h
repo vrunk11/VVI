@@ -10,6 +10,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <libavutil/csp.h>
+
 #include "vvi/chain.h"
 
 /* The light of a screen for an SDR signal, ITU-R BT.1886 */
@@ -20,6 +22,10 @@
 /* SMPTE ST 2084, light as a fraction of VVI_PQ_PEAK */
 double vvi_to_pq(double light);
 double vvi_from_pq(double signal);
+
+/* ITU-R BT.2100, HLG: the light of the scene, where a signal of 1 is 1 */
+double vvi_to_hlg(double light);
+double vvi_from_hlg(double signal);
 
 /* A function of numbers above 0, known at places that divide the way from each power of 2 to
    the next, and straight between them. Below the first place it goes straight to 0. */
@@ -53,7 +59,7 @@ static inline float vvi_table_at(const VviTable *table, float value)
 }
 
 /* From light in some primaries to light in others. White is D65 for all: it stays white. */
-void vvi_light_mix(float mix[3][3], enum AVColorPrimaries from, enum AVColorPrimaries to);
+void vvi_light_mix(float mix[3][3], const AVPrimaryCoefficients *from, enum AVColorPrimaries to);
 /* The primaries of such pictures, the usual ones when they do not say */
 enum AVColorPrimaries vvi_light_primaries(const VviFormat *format);
 /* Those of the two that hold more colours, the first when both hold as many. Unknown ones

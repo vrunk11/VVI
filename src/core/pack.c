@@ -11,7 +11,9 @@
 #include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
 
+#include "memory.h"
 #include "pack.h"
+#include "parallel.h"
 
 /* Position of UNIT, see picture.h and, for 16 bits, pack.h */
 #define UNIT_BITS(bits) ((bits) == 64 ? 48 : (bits) == 32 ? 30 : 14)
@@ -156,21 +158,39 @@ static void unpack_line(void *line, int bits, const uint8_t *from, const Compone
     }
 }
 
+static uint8_t *line_of(const VviPicture *picture, int plane, int y)
+{
+    const VviPlane *from = &picture->planes[plane];
+
+    return (uint8_t *)from->data + y * from->stride * (picture->bits / 8);
+}
+
+typedef struct Unpacking {
+    const VviPicture *to;
+    Component from[4];
+} Unpacking;
+
+static void unpack_one(void *context, int part, int plane, int y)
+{
+    const Unpacking *unpacking = context;
+    const VviPicture *to = unpacking->to;
+    const Component *from = &unpacking->from[plane];
+
+    (void)part;
+    unpack_line(line_of(to, plane, y), to->bits, from->data + y * from->stride, from,
+                to->planes[plane].width);
+}
+
 VviPicture *vvi_unpack(const AVFrame *frame, const VviFormat *format)
 {
     VviPicture *picture = vvi_picture_new(format, frame);
+    Unpacking unpacking = { .to = picture };
 
     if (!picture)
         return NULL;
-    for (int i = 0; i < picture->count; i++) {
-        const VviPlane *plane = &picture->planes[i];
-        const Component component = component_of(frame, i);
-
-        for (int y = 0; y < plane->height; y++)
-            unpack_line((uint8_t *)plane->data + y * plane->stride * (format->bits / 8),
-                        format->bits, component.data + y * component.stride, &component,
-                        plane->width);
-    }
+    for (int i = 0; i < picture->count; i++)
+        unpacking.from[i] = component_of(frame, i);
+    vvi_parallel_lines(picture, unpack_one, &unpacking);
     return picture;
 }
 
@@ -266,6 +286,19 @@ static void roll_block(float *values, int count, const VviRolloff *rolloff, floa
     }
 }
 
+static void read_block(float *values, int count, const void *line, int bits, int start)
+{
+    if (bits == 16)
+        for (int x = 0; x < count; x++)
+            values[x] = ((const int16_t *)line)[start + x];
+    else if (bits == 32)
+        for (int x = 0; x < count; x++)
+            values[x] = (float)((const int32_t *)line)[start + x];
+    else
+        for (int x = 0; x < count; x++)
+            values[x] = (float)((const int64_t *)line)[start + x];
+}
+
 static void pack_line_curved(uint8_t *to, const Component *component, const void *line, int bits,
                              int width, const Curve *curve)
 {
@@ -280,15 +313,7 @@ static void pack_line_curved(uint8_t *to, const Component *component, const void
         const int count = FFMIN(BLOCK, width - start);
         uint8_t *place = to + start * (ptrdiff_t)component->step;
 
-        if (bits == 16)
-            for (int x = 0; x < count; x++)
-                values[x] = ((const int16_t *)line)[start + x];
-        else if (bits == 32)
-            for (int x = 0; x < count; x++)
-                values[x] = (float)((const int32_t *)line)[start + x];
-        else
-            for (int x = 0; x < count; x++)
-                values[x] = (float)((const int64_t *)line)[start + x];
+        read_block(values, count, line, bits, start);
         roll_block(values, count, &curve->high, 1);
         roll_block(values, count, &curve->low, -1);
         for (int x = 0; x < count; x++)
@@ -371,28 +396,50 @@ static int is_alpha(const VviPicture *picture, int index)
     return index == 3 || (index == 1 && picture->count == 2);
 }
 
+/* The least and the most of each component, in the lines of each part */
+typedef struct Extremes {
+    const VviPicture *picture;
+    double low[VVI_MOST_THREADS][4], high[VVI_MOST_THREADS][4];
+} Extremes;
+
 #define EXTREMES(type)                                                              \
     do {                                                                            \
-        type least = 0, most = 0;                                                   \
-        for (int y = 0; y < plane->height; y++) {                                   \
-            const type *line = (const type *)plane->data + y * plane->stride;       \
-            if (!y)                                                                 \
-                least = most = line[0];                                             \
-            for (int x = 0; x < plane->width; x++) {                                \
-                least = FFMIN(least, line[x]);                                      \
-                most = FFMAX(most, line[x]);                                        \
-            }                                                                       \
+        const type *line = (const type *)line_of(picture, plane, y);                \
+        type least = line[0], most = line[0];                                       \
+        for (int x = 1; x < width; x++) {                                           \
+            least = FFMIN(least, line[x]);                                          \
+            most = FFMAX(most, line[x]);                                            \
         }                                                                           \
-        *low = (double)least;                                                       \
-        *high = (double)most;                                                       \
+        *low = FFMIN(*low, (double)least);                                          \
+        *high = FFMAX(*high, (double)most);                                         \
     } while (0)
 
-static void extremes(const VviPlane *plane, int bits, double *low, double *high)
+static void look_at_line(void *context, int part, int plane, int y)
 {
-    if (bits == 64)
+    Extremes *extremes = context;
+    const VviPicture *picture = extremes->picture;
+    const int width = picture->planes[plane].width;
+    double *low = &extremes->low[part][plane], *high = &extremes->high[part][plane];
+
+    if (picture->bits == 64)
         EXTREMES(int64_t);
     else
         EXTREMES(int32_t);
+}
+
+/* What all the parts found is in the first */
+static void find_extremes(Extremes *extremes, const VviPicture *picture)
+{
+    extremes->picture = picture;
+    for (int i = 0; i < VVI_MOST_THREADS * 4; i++) {
+        extremes->low[i / 4][i % 4] = INFINITY;
+        extremes->high[i / 4][i % 4] = -INFINITY;
+    }
+    vvi_parallel_lines(picture, look_at_line, extremes);
+    for (int i = 4; i < VVI_MOST_THREADS * 4; i++) {
+        extremes->low[0][i % 4] = FFMIN(extremes->low[0][i % 4], extremes->low[i / 4][i % 4]);
+        extremes->high[0][i % 4] = FFMAX(extremes->high[0][i % 4], extremes->high[i / 4][i % 4]);
+    }
 }
 
 /* Raises `strength` to what a value this far beyond an end needs. What limited range can
@@ -412,16 +459,17 @@ VviStrength vvi_strength_needed(const VviPicture *picture, const VviFormat *form
     const double unit = (double)(INT64_C(1) << UNIT_BITS(picture->bits));
     const int full = full_range(format), near = format->overflow == VVI_NEAR;
     VviStrength strength = { { 0 } };
+    Extremes extremes;
 
+    find_extremes(&extremes, picture);
     for (int i = 0; i < picture->count; i++) {
         const int chroma = !is_rgb(format) && (i == 1 || i == 2);
         const Range range = range_of(full, chroma, depth_of(source, i));
         const double distance = range.white - range.black;
-        double low, high;
+        const double low = extremes.low[0][i], high = extremes.high[0][i];
 
         if (is_alpha(picture, i))
             continue;
-        extremes(&picture->planes[i], picture->bits, &low, &high);
         /* the source reaches 0 in full range, a little further from grey than white */
         need(&strength.of[chroma ? VVI_CHROMA : VVI_BLACKS],
              (full ? 0 : range.black) - low / unit, distance, VVI_BLACK_ROOM, near);
@@ -446,6 +494,29 @@ static void stretch(Curve *curve, int full, int chroma, int source_depth, int de
                              to.black * (1 << depth) - from.black * unit * curve->scale;
 }
 
+typedef struct Packing {
+    const VviPicture *from;
+    Component to[4];
+    Curve curves[4];
+    int curved[4];
+} Packing;
+
+static void pack_one(void *context, int part, int plane, int y)
+{
+    const Packing *packing = context;
+    const VviPicture *from = packing->from;
+    const Component *component = &packing->to[plane];
+    const int width = from->planes[plane].width;
+    const uint8_t *line = line_of(from, plane, y);
+    uint8_t *to = component->data + y * component->stride;
+
+    (void)part;
+    if (packing->curved[plane])
+        pack_line_curved(to, component, line, from->bits, width, &packing->curves[plane]);
+    else
+        pack_line(to, component, line, from->bits, width);
+}
+
 int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFormat source,
              VviStrength strength, enum AVColorRange range, AVFrame *frame)
 {
@@ -453,17 +524,17 @@ int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFor
     const int full = full_range(format);
     const int stretched = range != AVCOL_RANGE_UNSPECIFIED && !is_rgb(format) &&
                           full != (range == AVCOL_RANGE_JPEG);
+    Packing packing = { .from = picture };
     int ret;
 
     frame->width = format->width;
     frame->height = format->height;
     frame->format = format->pixels;
-    if ((ret = av_frame_get_buffer(frame, 0)) < 0 ||
+    if ((ret = vvi_frame_get_buffer(frame)) < 0 ||
         (ret = av_frame_copy_props(frame, picture->info)) < 0)
         return ret;
 
     for (int i = 0; i < picture->count; i++) {
-        const VviPlane *plane = &picture->planes[i];
         const Component component = component_of(frame, i);
         const int depth = component.depth, source_depth = depth_of(source, i);
         const int chroma = !is_rgb(format) && (i == 1 || i == 2);
@@ -471,8 +542,6 @@ int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFor
         const int rolled = format->overflow && !alpha &&
                            (chroma ? strength.of[VVI_CHROMA] > 0 :
                             strength.of[VVI_BLACKS] > 0 || strength.of[VVI_WHITES] > 0);
-        const int curved = rolled || (stretched && !alpha) ||
-                           ((full || alpha) && depth != source_depth);
         const double codes = codes_per_unit(full || alpha, source_depth, depth);
         /* chroma turns around its grey, which is in the middle at every depth */
         Curve curve = {
@@ -484,18 +553,12 @@ int vvi_pack(const VviPicture *picture, const VviFormat *format, enum AVPixelFor
             stretch(&curve, full, chroma, source_depth, depth, unit);
         if (rolled)
             roll_off(&curve, range_of(full, chroma, source_depth), chroma, strength, unit);
-
-        for (int y = 0; y < plane->height; y++) {
-            const uint8_t *line = (const uint8_t *)plane->data +
-                                  y * plane->stride * (picture->bits / 8);
-            uint8_t *to = component.data + y * component.stride;
-
-            if (curved)
-                pack_line_curved(to, &component, line, picture->bits, plane->width, &curve);
-            else
-                pack_line(to, &component, line, picture->bits, plane->width);
-        }
+        packing.to[i] = component;
+        packing.curves[i] = curve;
+        packing.curved[i] = rolled || (stretched && !alpha) ||
+                            ((full || alpha) && depth != source_depth);
     }
+    vvi_parallel_lines(picture, pack_one, &packing);
     return 0;
 }
 
@@ -592,4 +655,53 @@ int vvi_share_component(AVFrame *to, const AVFrame *from, int index)
     to->data[to_plane] = from->data[from_plane];
     to->linesize[to_plane] = from->linesize[from_plane];
     return 1;
+}
+
+typedef struct Rolling {
+    const VviPicture *picture;
+    Curve curves[4];
+    int curved[4];
+} Rolling;
+
+static void roll_one(void *context, int part, int plane, int y)
+{
+    const Rolling *rolling = context;
+    const VviPicture *picture = rolling->picture;
+    const Curve *curve = &rolling->curves[plane];
+    const int width = picture->planes[plane].width;
+    void *line = line_of(picture, plane, y);
+    float values[BLOCK];
+
+    (void)part;
+    for (int start = 0; rolling->curved[plane] && start < width; start += BLOCK) {
+        const int count = FFMIN(BLOCK, width - start);
+
+        read_block(values, count, line, picture->bits, start);
+        roll_block(values, count, &curve->high, 1);
+        roll_block(values, count, &curve->low, -1);
+        if (picture->bits == 32)
+            for (int x = 0; x < count; x++)
+                ((int32_t *)line)[start + x] = (int32_t)values[x];
+        else
+            for (int x = 0; x < count; x++)
+                ((int64_t *)line)[start + x] = (int64_t)values[x];
+    }
+}
+
+void vvi_roll_off(VviPicture *picture, const VviFormat *format, VviStrength strength)
+{
+    const double unit = (double)(INT64_C(1) << UNIT_BITS(picture->bits));
+    Rolling rolling = { .picture = picture };
+
+    for (int i = 0; i < picture->count; i++) {
+        const int chroma = !is_rgb(format) && (i == 1 || i == 2);
+        const Range range = range_of(full_range(format), chroma, depth_of(format->pixels, i));
+
+        rolling.curved[i] = !is_alpha(picture, i) &&
+                            (chroma ? strength.of[VVI_CHROMA] > 0 :
+                             strength.of[VVI_BLACKS] > 0 || strength.of[VVI_WHITES] > 0);
+        roll_off(&rolling.curves[i], range, chroma, strength, unit);
+    }
+    if (rolling.curved[0] || (picture->count > 1 && rolling.curved[1]))
+        vvi_parallel_lines(picture, roll_one, &rolling);
 }

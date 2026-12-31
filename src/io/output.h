@@ -30,7 +30,8 @@ typedef struct VviOutput {
     int64_t copied;     /* pictures written without being encoded */
     int64_t next_dts;   /* of the next one, in the time base of its stream */
     AVBSFContext *layout; /* lays out the copied pictures as the container wants, or NULL */
-    AVBSFContext *label;  /* writes other colours in them, which stay as they are, or NULL */
+    AVBSFContext *label;  /* writes in them other colours, or edges to hide, or NULL: the pictures
+                             stay as they are */
     char *still;        /* of each input stream: it is copied without following the cadence */
     VviFallback answer; /* about the sound, when asked is set: it goes for every track */
     int asked;
@@ -53,6 +54,8 @@ int vvi_output_start_copy(VviOutput *output, const VviColor *color);
 int vvi_output_start(VviOutput *output, const VviFormat *format, double delay);
 /* Encodes and writes a picture, which may be modified */
 int vvi_output_picture(VviOutput *output, AVFrame *picture);
+/* What the encoder is chosen after */
+VviSource vvi_output_source(const VviOutput *output);
 /* See vvi_encoder_choose() */
 VviEncoderChoice vvi_output_choose(const VviOutput *output, enum AVPixelFormat pixels);
 /* Writes a packet of a stream that is copied */

@@ -28,23 +28,33 @@ typedef struct VviOptions {
     int bits;                 /* of the samples during processing: 32, 64; 0: 32 */
     int depth;                /* of the output; 0: like the source, or the fewest
                                  more that keep what goes beyond black and white */
+    const char *pixels;       /* pixel format of the output, by its name in FFmpeg: "yuv422p10",
+                                 "gbrp"; the pictures are converted to it. NULL: like the
+                                 source, or as depth says. Without depth. */
     const char *range;        /* of the output, in YUV: "limited" or "full", the pictures are
                                  brought to it; NULL: like the source, or full when that is
                                  what keeps what goes beyond black and white */
+    const char *aspect;       /* shape of the picture on screen, as in FFmpeg: "16:9", "16/9",
+                                 "1.7778"; the file says it, and the pictures stay as they are.
+                                 NULL: what the source says */
     int hdr;                  /* makes HDR10 of an SDR source, in 10 bits at least */
     int sdr;                  /* makes SDR of an HDR source, with 2 more bits, up to 16 */
     int white;                /* with either: light of the SDR white, in cd/m2; 0: 400 with
                                  hdr, 203 with sdr */
     const char *gamut;        /* what the colours are taken for, "source" (as they are), "p3" or
                                  "bt2020", more saturated: the file says it, and the pictures
-                                 stay as they are; with hdr, it is written in them. NULL: "p3".
-                                 A source with wider primaries always keeps them. */
-    int use_primary;          /* the colours keep the look they have with the primaries of the
-                                 source: those are kept, or with gamut the pictures are converted
-                                 to it. Without hdr or sdr, or without gamut. */
+                                 stay as they are; with hdr, it is written in them. NULL:
+                                 "source", "p3" with hdr. A source with wider primaries always
+                                 keeps them. */
+    const char *boost;        /* writes the source in BT.2020, more saturated, with 2 more
+                                 bits, before hdr and sdr. The strength: "low", "medium"
+                                 or "high", or "1" to "3", without gamut; "none" or "0", like
+                                 NULL, changes nothing. */
     int window;               /* seconds over which what goes beyond black and white
                                  is brought back; 0: by the size of the pictures */
     int lossless;             /* video_codec loses nothing, where it can */
+    int playback;             /* for a player that is waiting: without loss, quick to encode and
+                                 to decode; set when the output is a pipe */
     /* A track that can neither be copied nor encoded without losing something: "stop",
        "original" to copy it unprocessed, "mkv" for the same in that container when this
        one cannot hold it, "force" to write the sound in this one anyway, "lossless" to
@@ -75,8 +85,18 @@ int vvi_fallback_valid(const char *name);
 /* Is this "limited" or "full"? */
 int vvi_range_valid(const char *name);
 
+/* Is this a pixel format that vvi writes? */
+int vvi_pixels_valid(const char *name);
+
+/* Is this a shape, in one of the ways above? */
+int vvi_aspect_valid(const char *text);
+
 /* Is this one of the gamuts above? */
 int vvi_gamut_valid(const char *name);
+/* The same for the strengths of boost */
+int vvi_boost_valid(const char *name);
+/* Is it one that changes the colours? */
+int vvi_boost_changes(const char *name);
 
 /* Is this "integer" or "decimal"? */
 int vvi_cadence_valid(const char *variant);

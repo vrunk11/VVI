@@ -29,5 +29,11 @@ int vvi_codec_says_fields(enum AVCodecID codec);
 int vvi_says_full_range(const AVOutputFormat *container, enum AVCodecID codec);
 /* Will they know its primaries? */
 int vvi_says_primaries(const AVOutputFormat *container, enum AVCodecID codec);
+/* Will they know that the picture has this shape on screen? */
+int vvi_says_aspect(const AVOutputFormat *container, enum AVCodecID codec, AVRational aspect);
+/* MPEG-2 only has three of them */
+int vvi_mpeg2_has_aspect(AVRational aspect);
+/* Can it say by itself that some edges are not to be shown? */
+int vvi_container_hides(const AVOutputFormat *container);
 
 #endif

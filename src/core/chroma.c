@@ -14,7 +14,9 @@
 
 #include "chroma.h"
 #include "combine.h"
+#include "memory.h"
 #include "pack.h"
+#include "parallel.h"
 
 /* Chosen by eye: sharp edges of colour, for up to 3 % off on slow waves */
 static const VviChromaSettings usual = { 4, 2.0 };
@@ -36,18 +38,24 @@ typedef struct Kernel {
 /* Whole pictures, or the first and the second field */
 enum { PICTURE, FIELDS };
 
+/* What each thread works with. Each sample is made in one go, from its first line to its last
+   weight. */
+typedef struct Bench {
+    const void **taken;     /* where the samples of each weight are */
+    void *line;             /* with its margins */
+    void *part[4];          /* the samples of each phase */
+    void *made;             /* a line of the output */
+} Bench;
+
 struct VviChroma {
     VviFormat from, to;
     int bits;
     Kernel across;
     Kernel down[3];
-    /* each sample is made in one go, from its first line to its last weight */
-    const void **taken;     /* where the samples of each weight are */
     int margin;             /* samples repeated on both sides of a line */
-    void *line;             /* with its margins */
-    void *part[4];          /* the samples of each phase */
-    void *made;             /* a line of the output */
     VviPlane plane;         /* a component of the source */
+    int parts;
+    Bench benches[VVI_MOST_THREADS];
 };
 
 /* Modified Bessel function of the first kind, order 0 */
@@ -145,28 +153,30 @@ static void repeat_ends(void *line, int bits, int width, int margin)
 /* Puts the samples of the phases one after the other */
 #define INTERLEAVE(type)                                                            \
     do {                                                                            \
-        const type *a = state->part[0], *b = state->part[1];                        \
+        const type *a = bench->part[0], *b = bench->part[1];                        \
         if (phases == 2)                                                            \
             for (int x = 0; x < width / 2; x++) {                                   \
                 ((type *)to)[2 * x] = a[x];                                         \
                 ((type *)to)[2 * x + 1] = b[x];                                     \
             }                                                                       \
         for (int x = phases == 2 ? width / 2 * 2 : 0; x < width; x++)               \
-            ((type *)to)[x] = ((const type *)state->part[x % phases])[x / phases];  \
+            ((type *)to)[x] = ((const type *)bench->part[x % phases])[x / phases];  \
     } while (0)
 
 /* `line` has its margins */
-static void filter_line(const VviChroma *state, int bits, const void *line, void *to, int width)
+static void filter_line(const VviChroma *state, const Bench *bench, const void *line, void *to,
+                        int width)
 {
+    const int bits = state->bits;
     const Kernel *kernel = &state->across;
     const int phases = kernel->phases;
     const int stride = phases * kernel->rate_out / kernel->rate_in;
 
     for (int phase = 0; phase < phases && phase < width; phase++) {
         for (int i = 0; i < kernel->used[phase]; i++)
-            state->taken[i] = (const uint8_t *)line +
+            bench->taken[i] = (const uint8_t *)line +
                               (kernel->first[phase] + i) * (ptrdiff_t)(bits / 8);
-        vvi_combine(bits, phases == 1 ? to : state->part[phase], state->taken,
+        vvi_combine(bits, phases == 1 ? to : bench->part[phase], bench->taken,
                     kernel->own[phase], kernel->used[phase],
                     (width - phase + phases - 1) / phases, stride);
     }
@@ -186,7 +196,7 @@ static void *line_of(const VviPlane *plane, int bits, int y)
 }
 
 /* Makes line y of a picture, or of a field: one line out of `step` */
-static void filter_column(const VviChroma *state, const Kernel *kernel, int bits,
+static void filter_column(const Bench *bench, const Kernel *kernel, int bits,
                           const VviPlane *from, int start, int step, int y, void *to)
 {
     const int height = (from->height - start + step - 1) / step;
@@ -195,8 +205,8 @@ static void filter_column(const VviChroma *state, const Kernel *kernel, int bits
                       (int)((int64_t)(y - phase) * kernel->rate_out / kernel->rate_in);
 
     for (int i = 0; i < kernel->used[phase]; i++)
-        state->taken[i] = line_of(from, bits, start + step * av_clip(first + i, 0, height - 1));
-    vvi_combine(bits, to, state->taken, kernel->own[phase], kernel->used[phase], from->width, 1);
+        bench->taken[i] = line_of(from, bits, start + step * av_clip(first + i, 0, height - 1));
+    vvi_combine(bits, to, bench->taken, kernel->own[phase], kernel->used[phase], from->width, 1);
 }
 
 /* Where the first sample of chroma is, in samples of luma */
@@ -283,14 +293,21 @@ static int make_room(VviChroma *state)
     plane->height = AV_CEIL_RSHIFT(state->from.height, from->log2_chroma_h);
     plane->stride = FFALIGN(plane->width, 32);
     plane->data = av_malloc_array(plane->height, plane->stride * bytes);
-    state->taken = av_calloc(taps, sizeof(*state->taken));
-    state->line = av_malloc_array(width, bytes);
-    state->made = av_malloc_array(width, bytes);
-    if (!plane->data || !state->taken || !state->line || !state->made)
+    if (!plane->data)
         return AVERROR(ENOMEM);
-    for (int i = 0; state->across.phases > 1 && i < state->across.phases; i++)
-        if (!(state->part[i] = av_malloc_array(width, bytes)))
+    state->parts = vvi_parallel_parts();
+    for (int part = 0; part < state->parts; part++) {
+        Bench *bench = &state->benches[part];
+
+        bench->taken = av_calloc(taps, sizeof(*bench->taken));
+        bench->line = av_malloc_array(width, bytes);
+        bench->made = av_malloc_array(width, bytes);
+        if (!bench->taken || !bench->line || !bench->made)
             return AVERROR(ENOMEM);
+        for (int i = 0; state->across.phases > 1 && i < state->across.phases; i++)
+            if (!(bench->part[i] = av_malloc_array(width, bytes)))
+                return AVERROR(ENOMEM);
+    }
     return 0;
 }
 
@@ -326,77 +343,134 @@ void vvi_chroma_free(VviChroma *state)
     av_free(state->across.weights);
     for (int i = 0; i < 3; i++)
         av_free(state->down[i].weights);
-    for (int i = 0; i < 4; i++)
-        av_free(state->part[i]);
-    av_free(state->taken);
-    av_free(state->line);
-    av_free(state->made);
+    for (int part = 0; part < state->parts; part++) {
+        Bench *bench = &state->benches[part];
+
+        for (int i = 0; i < 4; i++)
+            av_free(bench->part[i]);
+        av_free(bench->taken);
+        av_free(bench->line);
+        av_free(bench->made);
+    }
     av_free(state->plane.data);
     av_free(state);
+}
+
+static void *line_with_margins(const VviChroma *state, const Bench *bench)
+{
+    return (uint8_t *)bench->line + state->margin * (state->bits / 8);
+}
+
+/* Inside the chain */
+typedef struct Resampling {
+    const VviChroma *state;
+    const VviPlane *from, *to;
+    const Kernel *kernel;
+} Resampling;
+
+static void resample_part(void *context, int part, int parts)
+{
+    const Resampling *work = context;
+    const VviChroma *state = work->state;
+    const VviPlane *from = work->from, *to = work->to;
+    const Kernel *kernel = work->kernel;
+    const Bench *bench = &state->benches[part];
+    const int bits = state->bits;
+    void *line = line_with_margins(state, bench);
+
+    for (int y = vvi_part_start(to->height, part, parts);
+         y < vvi_part_start(to->height, part + 1, parts); y++) {
+        if (changes_nothing(kernel))
+            memcpy(line, line_of(from, bits, y), from->width * (size_t)(bits / 8));
+        else
+            filter_column(bench, kernel, bits, from, 0, 1, y, line);
+        if (changes_nothing(&state->across)) {
+            memcpy(line_of(to, bits, y), line, to->width * (size_t)(bits / 8));
+        } else {
+            repeat_ends(line, bits, from->width, state->margin);
+            filter_line(state, bench, line, line_of(to, bits, y), to->width);
+        }
+    }
 }
 
 void vvi_chroma_resample(const VviChroma *state, const VviPlane *from, const VviPlane *to,
                          enum VviField field)
 {
-    const Kernel *kernel = &state->down[field == VVI_WHOLE ? PICTURE : FIELDS + field - VVI_TOP];
-    const int bits = state->bits;
-    void *line = (uint8_t *)state->line + state->margin * (bits / 8);
+    Resampling work = {
+        state, from, to, &state->down[field == VVI_WHOLE ? PICTURE : FIELDS + field - VVI_TOP],
+    };
 
-    for (int y = 0; y < to->height; y++) {
-        if (changes_nothing(kernel))
-            memcpy(line, line_of(from, bits, y), from->width * (size_t)(bits / 8));
-        else
-            filter_column(state, kernel, bits, from, 0, 1, y, line);
-        if (changes_nothing(&state->across)) {
-            memcpy(line_of(to, bits, y), line, to->width * (size_t)(bits / 8));
-        } else {
-            repeat_ends(line, bits, from->width, state->margin);
-            filter_line(state, bits, line, line_of(to, bits, y), to->width);
-        }
-    }
+    vvi_parallel(resample_part, &work, state->parts);
+}
+
+/* One component, between two pictures in the formats of files */
+typedef struct Conversion {
+    const VviChroma *state;
+    const AVFrame *from;
+    AVFrame *to;
+    int component;
+} Conversion;
+
+static void read_part(void *context, int part, int parts)
+{
+    const Conversion *work = context;
+    const VviPlane *plane = &work->state->plane;
+    const int bits = work->state->bits;
+
+    for (int y = vvi_part_start(plane->height, part, parts);
+         y < vvi_part_start(plane->height, part + 1, parts); y++)
+        vvi_unpack_line(work->from, work->component, y, line_of(plane, bits, y), bits,
+                        plane->width);
 }
 
 /* Down first, on the lines of the source, then across */
-static void resample(const VviChroma *state, const AVFrame *from, AVFrame *to, int component)
+static void convert_part(void *context, int part, int parts)
 {
+    const Conversion *work = context;
+    const VviChroma *state = work->state;
+    const Bench *bench = &state->benches[part];
     const AVPixFmtDescriptor *layout = av_pix_fmt_desc_get(state->to.pixels);
-    const int width = AV_CEIL_RSHIFT(to->width, layout->log2_chroma_w);
-    const int height = AV_CEIL_RSHIFT(to->height, layout->log2_chroma_h);
+    const int width = AV_CEIL_RSHIFT(work->to->width, layout->log2_chroma_w);
+    const int height = AV_CEIL_RSHIFT(work->to->height, layout->log2_chroma_h);
     const VviPlane *plane = &state->plane;
-    const int fields = (from->flags & AV_FRAME_FLAG_INTERLACED) && plane->height > 1 ? 2 : 1;
+    const int fields = (work->from->flags & AV_FRAME_FLAG_INTERLACED) && plane->height > 1 ? 2 : 1;
     const int down = plane->height != height, across = !changes_nothing(&state->across);
     const int bits = state->bits;
-    void *line = (uint8_t *)state->line + state->margin * (bits / 8);
+    void *line = line_with_margins(state, bench);
 
-    for (int y = 0; y < plane->height; y++)
-        vvi_unpack_line(from, component, y, line_of(plane, bits, y), bits, plane->width);
-    for (int y = 0; y < height; y++) {
+    for (int y = vvi_part_start(height, part, parts); y < vvi_part_start(height, part + 1, parts);
+         y++) {
         const Kernel *kernel = &state->down[fields == 2 ? FIELDS + y % 2 : PICTURE];
         const void *made = down || across ? line : line_of(plane, bits, y);
 
         if (down)
-            filter_column(state, kernel, bits, plane, fields == 2 ? y % 2 : 0, fields, y / fields,
+            filter_column(bench, kernel, bits, plane, fields == 2 ? y % 2 : 0, fields, y / fields,
                           line);
         else if (across)
             memcpy(line, line_of(plane, bits, y), plane->width * (size_t)(bits / 8));
         if (across) {
             repeat_ends(line, bits, plane->width, state->margin);
-            filter_line(state, bits, line, state->made, width);
-            made = state->made;
+            filter_line(state, bench, line, bench->made, width);
+            made = bench->made;
         }
-        vvi_pack_line(made, bits, &state->to, state->from.pixels, to, component, y, width);
+        vvi_pack_line(made, bits, &state->to, state->from.pixels, work->to, work->component, y,
+                      width);
     }
 }
 
 /* Luma and alpha: only the way they are written may change */
-static void pass(const VviChroma *state, const AVFrame *from, AVFrame *to, int component)
+static void pass_part(void *context, int part, int parts)
 {
-    if (vvi_share_component(to, from, component))
-        return;
-    for (int y = 0; y < to->height; y++) {
-        vvi_unpack_line(from, component, y, state->line, state->bits, to->width);
-        vvi_pack_line(state->line, state->bits, &state->to, state->from.pixels, to, component, y,
-                      to->width);
+    const Conversion *work = context;
+    const VviChroma *state = work->state;
+    const int width = work->to->width, height = work->to->height;
+    void *line = state->benches[part].line;
+
+    for (int y = vvi_part_start(height, part, parts); y < vvi_part_start(height, part + 1, parts);
+         y++) {
+        vvi_unpack_line(work->from, work->component, y, line, state->bits, width);
+        vvi_pack_line(line, state->bits, &state->to, state->from.pixels, work->to,
+                      work->component, y, width);
     }
 }
 
@@ -411,13 +485,17 @@ int vvi_chroma_convert(VviChroma *state, AVFrame *picture)
         made->width = picture->width;
         made->height = picture->height;
         vvi_color_apply(&state->to.color, made);
-        ret = av_frame_get_buffer(made, 0);
+        ret = vvi_frame_get_buffer(made);
     }
     for (int i = 0; ret >= 0 && i < count; i++) {
-        if (i == 1 || i == 2)
-            resample(state, picture, made, i);
-        else
-            pass(state, picture, made, i);
+        Conversion work = { state, picture, made, i };
+
+        if (i == 1 || i == 2) {
+            vvi_parallel(read_part, &work, state->parts);
+            vvi_parallel(convert_part, &work, state->parts);
+        } else if (!vvi_share_component(made, picture, i)) {
+            vvi_parallel(pass_part, &work, state->parts);
+        }
     }
     if (ret >= 0) {
         av_frame_unref(picture);

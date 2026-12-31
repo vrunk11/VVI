@@ -20,11 +20,8 @@
 /* The brightest light of a source that does not say it, and the one HLG is defined with */
 #define USUAL_PEAK 1000.0
 
-/* ITU-R BT.2100, HLG: from a signal to the light of the scene, and from there to that of a
-   screen of USUAL_PEAK, by its brightness raised to this */
-#define HLG_A 0.17883277
-#define HLG_B 0.28466892
-#define HLG_C 0.55991073
+/* ITU-R BT.2100, HLG: from the light of the scene to that of a screen of USUAL_PEAK, by its
+   brightness raised to this */
 #define HLG_GAMMA 1.2
 
 /* How far a channel is from the brightest one, as a fraction of it, in the signal: 0 is grey,
@@ -99,8 +96,7 @@ static double show_pq(const void *unused, double signal)
 static double show_hlg(const void *unused, double signal)
 {
     (void)unused;
-    signal = FFMIN(signal, 1);
-    return signal <= 0.5 ? signal * signal / 3 : (exp((signal - HLG_C) / HLG_A) + HLG_B) / 12;
+    return vvi_from_hlg(FFMIN(signal, 1));
 }
 
 static double brighten(const void *unused, double luminance)
@@ -179,7 +175,8 @@ static int open_sdr(void *opaque, const void *opaque_settings, const VviFormat *
     out->overflow = VVI_INSIDE;
     if (out->pixels == AV_PIX_FMT_NONE)
         return AVERROR(ENOSYS);
-    vvi_light_mix(state->mix, vvi_light_primaries(in), settings->gamut);
+    vvi_light_mix(state->mix, &av_csp_primaries_desc_from_id(vvi_light_primaries(in))->prim,
+                  settings->gamut);
     /* PQ is steep: more places */
     if ((ret = vvi_table_fill(&state->shown, -8, 1, 10, state->hlg ? show_hlg : show_pq,
                               NULL)) < 0 ||
@@ -361,9 +358,40 @@ static int is_packed(const State *state, const VviPicture *picture)
 
 #define SPARE 14            /* bits of a 32-bit sample under those of 16 */
 
+typedef struct Halving {
+    const VviPicture *picture, *packed;
+    int32_t lost[VVI_MOST_THREADS];     /* bits that do not fit, in each part */
+} Halving;
+
+static void pack_line(void *context, int part, int plane, int y)
+{
+    Halving *halving = context;
+    const int32_t *from = vvi_line32(halving->picture, plane, y);
+    uint16_t *to = (uint16_t *)vvi_line32(halving->packed, plane, y);
+    int32_t lost = 0;
+
+    for (int x = 0; x < halving->picture->planes[plane].width; x++) {
+        to[x] = (uint16_t)(from[x] >> SPARE);
+        lost |= from[x] ^ ((int32_t)to[x] << SPARE);
+    }
+    halving->lost[part] |= lost;
+}
+
+static void unpack_line(void *context, int part, int plane, int y)
+{
+    const Halving *halving = context;
+    const uint16_t *from = (const uint16_t *)vvi_line32(halving->packed, plane, y);
+    int32_t *to = vvi_line32(halving->picture, plane, y);
+
+    (void)part;
+    for (int x = 0; x < halving->picture->planes[plane].width; x++)
+        to[x] = (int32_t)from[x] << SPARE;
+}
+
 static VviPicture *pack(const State *state, VviPicture *picture)
 {
     VviFormat format = state->in;
+    Halving halving = { .picture = picture };
     VviPicture *packed;
     int32_t lost = 0;
 
@@ -371,35 +399,24 @@ static VviPicture *pack(const State *state, VviPicture *picture)
     if (picture->bits != 32 || state->in.width < 2 ||
         !(packed = vvi_picture_new(&format, picture->info)))
         return picture;
-    for (int i = 0; i < picture->count; i++)
-        for (int y = 0; y < picture->planes[i].height; y++) {
-            const int32_t *from = vvi_line32(picture, i, y);
-            uint16_t *to = (uint16_t *)vvi_line32(packed, i, y);
-
-            for (int x = 0; x < picture->planes[i].width; x++) {
-                to[x] = (uint16_t)(from[x] >> SPARE);
-                lost |= from[x] ^ ((int32_t)to[x] << SPARE);
-            }
-        }
+    halving.packed = packed;
+    vvi_parallel_lines(picture, pack_line, &halving);
+    for (int part = 0; part < VVI_MOST_THREADS; part++)
+        lost |= halving.lost[part];
     vvi_picture_free(lost ? packed : picture);
     return lost ? picture : packed;
 }
 
 static VviPicture *unpack(const State *state, VviPicture *packed)
 {
+    Halving halving = { .packed = packed };
     VviPicture *picture;
 
     if (!is_packed(state, packed))
         return packed;
-    picture = vvi_picture_new(&state->in, packed->info);
-    for (int i = 0; picture && i < picture->count; i++)
-        for (int y = 0; y < picture->planes[i].height; y++) {
-            const uint16_t *from = (const uint16_t *)vvi_line32(packed, i, y);
-            int32_t *to = vvi_line32(picture, i, y);
-
-            for (int x = 0; x < picture->planes[i].width; x++)
-                to[x] = (int32_t)from[x] << SPARE;
-        }
+    halving.picture = picture = vvi_picture_new(&state->in, packed->info);
+    if (picture)
+        vvi_parallel_lines(picture, unpack_line, &halving);
     vvi_picture_free(packed);
     return picture;
 }

@@ -140,10 +140,39 @@ int vvi_says_full_range(const AVOutputFormat *container, enum AVCodecID codec)
     }
 }
 
-int vvi_says_primaries(const AVOutputFormat *container, enum AVCodecID codec)
+/* Matroska and MP4 describe the pictures in detail */
+static int describes(const AVOutputFormat *container)
 {
     static const char *const names[] = { "matroska", "webm", "mov", "mp4" };
 
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+        if (!strcmp(container->name, names[i]))
+            return 1;
+    return 0;
+}
+
+int vvi_mpeg2_has_aspect(AVRational aspect)
+{
+    return !av_cmp_q(aspect, (AVRational){ 4, 3 }) || !av_cmp_q(aspect, (AVRational){ 16, 9 }) ||
+           !av_cmp_q(aspect, (AVRational){ 221, 100 });
+}
+
+int vvi_says_aspect(const AVOutputFormat *container, enum AVCodecID codec, AVRational aspect)
+{
+    if (describes(container) || !strcmp(container->name, "avi") ||
+        !strcmp(container->name, "nut"))
+        return 1;
+    return codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC ||
+           (codec == AV_CODEC_ID_MPEG2VIDEO && vvi_mpeg2_has_aspect(aspect));
+}
+
+int vvi_container_hides(const AVOutputFormat *container)
+{
+    return describes(container);
+}
+
+int vvi_says_primaries(const AVOutputFormat *container, enum AVCodecID codec)
+{
     switch (codec) {
     case AV_CODEC_ID_H264:
     case AV_CODEC_ID_HEVC:
@@ -152,9 +181,6 @@ int vvi_says_primaries(const AVOutputFormat *container, enum AVCodecID codec)
     case AV_CODEC_ID_PRORES:
         return 1;
     default:
-        for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
-            if (!strcmp(container->name, names[i]))
-                return 1;
-        return 0;
+        return describes(container);
     }
 }

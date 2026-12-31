@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: 2026 vrunk11
  */
+#include <math.h>
 #include <string.h>
 
 #include <libavutil/common.h>
@@ -25,6 +26,20 @@ struct VviWindow {
     Held last;          /* the latest one received, which may have left */
     int started;
 };
+
+double vvi_window_usual(int width, int height)
+{
+    const double area = (double)width * height / (1920 * 1080);
+
+    return av_clipd(10 - log2(area), 1, 10);
+}
+
+double vvi_window_time(double last, const AVFrame *info, AVRational rate)
+{
+    const double step = rate.num > 0 && rate.den > 0 ? av_q2d(av_inv_q(rate)) : 1 / 25.0;
+
+    return info->pts == AV_NOPTS_VALUE ? last + step : (double)info->pts / VVI_TICKS;
+}
 
 VviWindow *vvi_window_new(double seconds)
 {
